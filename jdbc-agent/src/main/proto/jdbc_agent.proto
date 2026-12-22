@@ -15,6 +15,7 @@ service JdbcAgent {
   rpc ListRoutines(ListRoutinesRequest) returns (ListRoutinesResponse);
   rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
   rpc ListColumns(ListColumnsRequest) returns (ListColumnsResponse);
+  rpc ApplyTableChanges(ApplyTableChangesRequest) returns (QueryResult);
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
 }
 
@@ -66,6 +67,20 @@ message QueryResult {
 
 message Row {
   repeated string values = 1;
+  repeated uint32 null_indices = 2;
+}
+
+message TableChange {
+  string sql = 1;
+  Row parameters = 2;
+  uint32 source_row = 3;
+}
+
+message ApplyTableChangesRequest {
+  string token = 1;
+  string session_id = 2;
+  repeated TableChange changes = 3;
+  bool postgres = 4;
 }
 
 message ListSchemasRequest {

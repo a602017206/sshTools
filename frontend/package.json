@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "6.20.3",
     "@codemirror/lang-css": "^6.3.1",
     "@codemirror/lang-html": "^6.4.12",
     "@codemirror/lang-javascript": "^6.2.5",
@@ -27,6 +28,8 @@
     "chart.js": "^4.4.7",
     "clsx": "^2.1.1",
     "codemirror": "^6.0.2",
+    "lossless-json": "4.3.4",
+    "sql-formatter": "15.10.1",
     "svelte": "^4.2.19",
     "yaml": "^2.9.1",
     "zmodem.js": "^0.1.10"

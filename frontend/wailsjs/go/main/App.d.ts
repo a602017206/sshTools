@@ -4,10 +4,13 @@ import {config} from '../models';
 import {copilot} from '../models';
 import {service} from '../models';
 import {ssh} from '../models';
+import {tunnel} from '../models';
 import {docker} from '../models';
 import {main} from '../models';
 
 export function AddConnection(arg1:config.ConnectionConfig):Promise<void>;
+
+export function ApplyTableRows(arg1:string,arg2:string):Promise<number>;
 
 export function BindSessionConnection(arg1:string,arg2:string):Promise<void>;
 
@@ -155,6 +158,8 @@ export function GetTableSchemaInSchema(arg1:string,arg2:string,arg3:string,arg4:
 
 export function GetTransferStatus(arg1:string):Promise<ssh.TransferProgress>;
 
+export function GetTunnelStatus(arg1:string):Promise<tunnel.TunnelState>;
+
 export function GetVersion():Promise<string>;
 
 export function Greet(arg1:string):Promise<string>;
@@ -271,11 +276,15 @@ export function SavePassword(arg1:string,arg2:string):Promise<void>;
 
 export function SaveRemoteTextFile(arg1:string,arg2:string,arg3:string):Promise<void>;
 
+export function SaveTableExport(arg1:string,arg2:string,arg3:string):Promise<string>;
+
 export function SearchDirectories(arg1:string,arg2:string,arg3:string,arg4:number,arg5:number):Promise<Array<ssh.SearchResult>>;
 
 export function SearchSessionLogs(arg1:string,arg2:string,arg3:number):Promise<Array<service.SessionLogHit>>;
 
 export function SelectBackgroundImage():Promise<service.BackgroundImageResult>;
+
+export function SelectDatabaseFile():Promise<string>;
 
 export function SelectDownloadDirectory():Promise<string>;
 
@@ -290,6 +299,8 @@ export function SelectJDBCRuntimeArchive():Promise<string>;
 export function SelectSQLFile():Promise<string>;
 
 export function SelectSSHKeyFile():Promise<string>;
+
+export function SelectTableImportFile():Promise<string>;
 
 export function SelectUploadDirectory():Promise<string>;
 
@@ -333,9 +344,17 @@ export function StartDockerExec(arg1:string,arg2:string,arg3:string,arg4:number,
 
 export function StartSQLFile(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function StartTunnel(arg1:string):Promise<void>;
+
+export function StartTunnelRule(arg1:string,arg2:string):Promise<void>;
+
 export function StopDockerContainer(arg1:string,arg2:string):Promise<void>;
 
 export function StopDockerContainerLogs(arg1:string,arg2:string):Promise<void>;
+
+export function StopTunnel(arg1:string):Promise<void>;
+
+export function StopTunnelRule(arg1:string,arg2:string):Promise<void>;
 
 export function SuggestCommands(arg1:string,arg2:string,arg3:number):Promise<Array<service.CommandHistoryEntry>>;
 

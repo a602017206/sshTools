@@ -32,6 +32,7 @@
   import { formatFileModified } from '../lib/fileType.js';
   import { canUploadDroppedFiles, normalizeDroppedFilePaths } from '../lib/fileDropUpload.js';
   import { resolveUploadDestination } from '../lib/uploadDestination.js';
+  import { selectFile, selectAllFiles, selectionForContextMenu, reconcileSelection, selectedDownloadPaths, downloadSelectedFiles } from '../lib/fileManagerSelection.js';
   import {
     buildRemoteIndex,
     normalizeUploadItems,
@@ -99,6 +100,17 @@
   let isLoading = false;
   let error = null;
   let selectedFiles = new Set();
+  let selectionAnchor = null;
+  let selectionSession = null;
+  let selectionPath = null;
+  let downloadPending = false;
+  $: downloadablePaths = selectedDownloadPaths(files || [], selectedFiles);
+  $: if (selectionSession !== $activeSessionIdStore || selectionPath !== currentPath) {
+    selectionSession = $activeSessionIdStore;
+    selectionPath = currentPath;
+    selectedFiles = new Set();
+    selectionAnchor = null;
+  }
 
   // Transfer progress unsubscribers
   let progressUnsubscribers = [];
@@ -299,6 +311,8 @@
     try {
       const fileList = await ListFiles($activeSessionIdStore, path);
       files = fileList || [];
+      selectedFiles = path === currentPath ? reconcileSelection(files, selectedFiles) : new Set();
+      if (!selectedFiles.has(selectionAnchor)) selectionAnchor = null;
       setSessionPath($activeSessionIdStore, path);
       currentPath = path;
     } catch (err) {
@@ -455,29 +469,40 @@
     });
   }
 
-  async function handleDownload(file) {
-    if (!$activeSessionIdStore || !isSessionConnected || isLocalSession || file.is_dir) return;
-
+  async function handleDownload(file = null) {
+    if (!$activeSessionIdStore || !canUseFileManager || downloadPending) return;
+    downloadPending = true;
     try {
-      const localDir = await SelectDownloadDirectory();
-      if (!localDir) return;
-
-      const transferIDs = await DownloadFiles($activeSessionIdStore, [file.path], localDir);
-      transferIDs.forEach((id) => subscribeToTransfer(id, 'download'));
+      await downloadSelectedFiles({
+        files: file ? [file] : displayFiles,
+        selected: file ? new Set([file.path]) : selectedFiles,
+        sessionId: $activeSessionIdStore,
+        selectDirectory: SelectDownloadDirectory,
+        download: DownloadFiles,
+        subscribe: (id) => subscribeToTransfer(id, 'download'),
+      });
     } catch (err) {
       console.error('Download failed:', err);
       error = err.message || '下载失败';
+    } finally {
+      downloadPending = false;
     }
   }
 
-  function handleSelectFile(file) {
-    if (!file || file.is_parent) return;
-    selectedFiles = new Set([file.path]);
+  function handleItemClick(file, event = {}) {
+    const result = selectFile(displayFiles, selectedFiles, file, event, selectionAnchor);
+    selectedFiles = result.selected;
+    selectionAnchor = result.anchor;
   }
 
-  function handleItemClick(file) {
-    if (!file || file.is_parent) return;
-    handleSelectFile(file);
+  function handleSelectAll() {
+    selectedFiles = selectAllFiles(displayFiles);
+    selectionAnchor = null;
+  }
+
+  function handleClearSelection() {
+    selectedFiles = new Set();
+    selectionAnchor = null;
   }
 
   function handleParentClick(file) {
@@ -490,11 +515,12 @@
     event.stopPropagation();
     clearWindowSelection();
     if (file?.is_parent) {
+      handleClearSelection();
       openContextMenu(event, null);
       return;
     }
-    if (file) handleSelectFile(file);
-    else selectedFiles = new Set();
+    selectedFiles = selectionForContextMenu(selectedFiles, file);
+    if (!file || !selectedFiles.has(selectionAnchor)) selectionAnchor = file?.path || null;
     openContextMenu(event, file || null);
   }
 
@@ -574,7 +600,7 @@
         await handleToggleFavorite();
         break;
       case 'downloadTo':
-        if (file && !file.is_dir) await handleDownload(file);
+        await handleDownload();
         break;
       case 'uploadFiles':
         await handleUpload();
@@ -791,6 +817,16 @@
     if (showRenameDialog || showDeleteConfirm || showSettingsDialog || isEditingPath || isDirSearchOpen || uploadConflictOpen || textEditorFile) return;
     const tag = event.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      handleSelectAll();
+      return;
+    }
+    if (event.key === 'Escape') {
+      closeContextMenu();
+      handleClearSelection();
+      return;
+    }
     const action = matchFileManagerShortcut(event, { isMac });
     if (!action) return;
     event.preventDefault();
@@ -1203,7 +1239,7 @@
             on:click={handleUpload}
             disabled={isLocalSession}
             class="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/30 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            title="上传文件"
+            title="上传文件（可多选）"
           >
             <svg class="w-4 h-4 text-blue-500 dark:text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -1222,7 +1258,9 @@
           </button>
           <button
             class="p-1.5 hover:bg-green-50 dark:hover:bg-green-900/30 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            title="下载到本地"
+            on:click={() => handleDownload()}
+            disabled={!canUseFileManager || downloadPending || downloadablePaths.length === 0}
+            title="下载选中文件（不含文件夹）"
           >
             <svg class="w-4 h-4 text-green-500 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -1481,6 +1519,14 @@
     {/if}
   </div>
 
+  {#if canUseFileManager}
+    <div class="flex items-center gap-2 px-3 py-2 text-xs text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
+      <button type="button" on:click={handleSelectAll} disabled={isLoading || files.length === 0} class="hover:text-blue-500 disabled:opacity-50">全选</button>
+      <button type="button" on:click={handleClearSelection} disabled={selectedFiles.size === 0} class="hover:text-blue-500 disabled:opacity-50">取消全选</button>
+      <span class="ml-auto" title="Ctrl/Cmd 点击多选，Shift 点击连选；下载仅包含文件">已选 {selectedFiles.size} 项 · 可下载 {downloadablePaths.length} 个文件</span>
+    </div>
+  {/if}
+
   <!-- 文件列表 -->
   <div
     class="flex-1 overflow-y-auto scrollbar-thin text-xs"
@@ -1527,7 +1573,7 @@
         <div
           data-file-row="true"
           class="group flex items-center gap-2 px-3 py-2 cursor-pointer transition-colors mx-2 my-0.5 rounded-lg {file.is_parent ? 'text-gray-500 dark:text-gray-400 italic' : ''} {selectedFiles.has(file.path) && !file.is_parent ? 'file-manager__row--selected' : 'file-manager__row'}"
-          on:click={() => (file.is_parent ? handleParentClick(file) : handleItemClick(file))}
+          on:click={(event) => (file.is_parent ? handleParentClick(file) : handleItemClick(file, event))}
           on:dblclick={() => {
             if (file.is_dir && !file.is_parent) {
               navigateTo(file.path, true);
@@ -1538,6 +1584,16 @@
           on:contextmenu={(event) => handleContextMenu(event, file)}
           on:selectstart|preventDefault
         >
+          {#if !file.is_parent}
+            <input
+              type="checkbox"
+              aria-label={`选择 ${file.name}`}
+              checked={selectedFiles.has(file.path)}
+              on:click|stopPropagation={(event) => handleItemClick(file, { toggle: true, shiftKey: event.shiftKey })}
+              on:dblclick|stopPropagation
+              class="shrink-0 accent-blue-500"
+            />
+          {/if}
           {#if file.is_parent}
             <FileTypeIcon {file} size={18} />
             <div class="flex-1 min-w-0">
@@ -1584,6 +1640,8 @@
       x={contextMenu.x}
       y={contextMenu.y}
       file={contextMenu.file}
+      downloadCount={downloadablePaths.length}
+      downloadPending={downloadPending}
       currentPath={currentPath}
       favorites={fileManagerConfig.favorites}
       historyEnabled={fileManagerConfig.historyEnabled}

@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -47,10 +49,13 @@ func (p *KafkaNativeProvider) Connect(ctx context.Context, cfg NativeDatabaseCon
 		_ = client.Close()
 		return nil, err
 	}
-	return &kafkaNativeSession{client: client}, nil
+	return &kafkaNativeSession{client: client, messageOperations: newMessageOperations(NativeDatabaseTypeKafka, client)}, nil
 }
 
-type kafkaNativeSession struct{ client KafkaNativeClient }
+type kafkaNativeSession struct {
+	messageOperations
+	client KafkaNativeClient
+}
 
 func (s *kafkaNativeSession) ListPrimaryResources(ctx context.Context) ([]NativeResource, error) {
 	topics, err := s.client.ListTopics(ctx)
@@ -83,7 +88,7 @@ func (kafkaFranzClientFactory) New(_ context.Context, cfg NativeDatabaseConfig) 
 	if port == 0 {
 		port = 9092
 	}
-	client, err := kgo.NewClient(kgo.SeedBrokers(host + ":" + strconv.Itoa(port)))
+	client, err := kgo.NewClient(kgo.SeedBrokers(host+":"+strconv.Itoa(port)), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.RecordDeliveryTimeout(15*time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -137,3 +142,65 @@ func (c *kafkaFranzClient) DescribeTopic(ctx context.Context, name string) (Nati
 	return NativeResourceDetails{Kind: NativeResourceKindCollection, Name: name, Summary: fmt.Sprintf("%d 个分区", len(partitions)), Content: string(content)}, nil
 }
 func (c *kafkaFranzClient) Close() error { c.client.Close(); return nil }
+
+func (c *kafkaFranzClient) sendMessage(ctx context.Context, name string, msg messageWrite) (string, error) {
+	record := &kgo.Record{Topic: name, Partition: *msg.Partition, Value: []byte(msg.Value)}
+	if msg.Key != "" {
+		record.Key = []byte(msg.Key)
+	}
+	for key, value := range msg.Headers {
+		record.Headers = append(record.Headers, kgo.RecordHeader{Key: key, Value: []byte(value)})
+	}
+	if err := c.client.ProduceSync(ctx, record).FirstErr(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("分区 %d · Offset %d", record.Partition, record.Offset), nil
+}
+
+func (c *kafkaFranzClient) readMessages(ctx context.Context, name string, q messageRead) ([]messageRecord, error) {
+	offset := kgo.NewOffset().AtStart()
+	switch q.Start {
+	case "latest":
+		offset = kgo.NewOffset().AtEnd().Relative(-int64(q.Limit))
+	case "offset":
+		n, _ := strconv.ParseInt(q.Offset, 10, 64)
+		offset = kgo.NewOffset().At(n)
+	}
+	// 独立客户端直接分配分区，不加入消费组，也不影响其他调试请求的位点。
+	opts := append([]kgo.Opt{}, c.client.Opts()...)
+	reader, err := kgo.NewClient(append(opts,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{name: {*q.Partition: offset}}),
+		kgo.ConsumeResetOffset(kgo.NoResetOffset()), kgo.FetchIsolationLevel(kgo.ReadCommitted()),
+		kgo.FetchMaxBytes(4<<20), kgo.FetchMaxPartitionBytes(4<<20), kgo.FetchMaxWait(300*time.Millisecond))...)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	poll, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(c.client.Context(), cancel)
+	defer stop()
+	fetches := reader.PollRecords(poll, q.Limit)
+	if err := fetches.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rows := make([]messageRecord, 0, q.Limit)
+	fetches.EachRecord(func(r *kgo.Record) {
+		row := previewMessage(r.Value)
+		row.Offset = strconv.FormatInt(r.Offset, 10)
+		row.Time = r.Timestamp.UnixMilli()
+		row.Key = string(r.Key)
+		headers := make([][2]string, 0, len(r.Headers))
+		for _, h := range r.Headers {
+			headers = append(headers, [2]string{h.Key, string(h.Value)})
+		}
+		if len(headers) > 0 {
+			row.Headers = headers
+		}
+		rows = append(rows, row)
+	})
+	return rows, nil
+}

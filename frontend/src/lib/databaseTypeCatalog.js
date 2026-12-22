@@ -1,6 +1,9 @@
+import { jdbcProducts } from './jdbcProducts.js';
+
 /** 连接类型细分组（对齐 dbx 侧栏概念；与资产域 cache/search/mq 并存）。 */
 export const DATABASE_TYPE_CATEGORIES = [
   { id: 'relational', label: '关系型数据库' },
+  { id: 'analytics', label: '分析型数据库' },
   { id: 'domestic', label: '国产数据库' },
   { id: 'lightweight', label: '轻量数据库' },
   { id: 'document_cache_search', label: '文档 / 缓存 / 检索' },
@@ -9,6 +12,7 @@ export const DATABASE_TYPE_CATEGORIES = [
 ];
 
 const CATEGORY_BY_TYPE = {
+  ...Object.fromEntries(jdbcProducts.map(item => [item.value, item.category])),
   mysql: 'relational',
   postgresql: 'relational',
   oracle: 'relational',
@@ -45,6 +49,7 @@ export function categoryLabel(categoryId) {
 export const JDBC_DRIVER_CATEGORIES = [
   { id: 'all', label: '全部驱动' },
   { id: 'relational', label: '关系型数据库' },
+  { id: 'analytics', label: '分析型数据库' },
   { id: 'domestic', label: '国产数据库' },
   { id: 'lightweight', label: '轻量数据库' }
 ];

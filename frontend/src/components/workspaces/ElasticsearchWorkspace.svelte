@@ -1,4 +1,19 @@
 <script>
+  import { stringify } from 'lossless-json';
+  import Dialog from '../ui/Dialog.svelte';
+  import DatabaseTypeIcon from '../icons/DatabaseTypeIcon.svelte';
+  import JsonEditor from './JsonEditor.svelte';
+  import ResourceBrowser from './ResourceBrowser.svelte';
+  import ElasticsearchTemplates from './ElasticsearchTemplates.svelte';
+  import { prettyJson } from '../../lib/elasticsearchTemplates.js';
+  import ElasticsearchDiscoverTools from './ElasticsearchDiscoverTools.svelte';
+  import ElasticsearchCharts from './ElasticsearchCharts.svelte';
+  import ElasticsearchAnalyzer from './ElasticsearchAnalyzer.svelte';
+  import ElasticsearchMonitor from './ElasticsearchMonitor.svelte';
+  import {
+    discoverFields, discoverConditions, buildDiscoverRequest, emptyDiscoverView, savedSearchKey, columnText
+  } from '../../lib/elasticsearchDiscover.js';
+  import './workspace.css';
   import { onMount } from 'svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import { nativeDatabaseWorkspace } from '../../lib/nativeDatabaseWorkspace.js';
@@ -8,14 +23,14 @@
     buildElasticsearchDevToolsQuery,
     buildElasticsearchDocumentPayload,
     buildElasticsearchPagedQuery,
-    defaultElasticsearchQuery,
-    filterNativeResources,
+    ES_MAX_FROM,
+    canPageElasticsearch,
     formatMutationMessage,
     parseElasticsearchClusterOverview,
     parseElasticsearchIndexMetadata,
     parseElasticsearchQueryHits,
     parseNativeMutationArtifact,
-    parseNativeResourceContent
+    parsePreciseJSON
   } from '../../lib/nativeDatabaseOperations.js';
   import { COPILOT_APPLY_NATIVE, COPILOT_EXECUTE_NATIVE } from '../../lib/copilotApply.js';
   import { applyNativeArtifactToElasticsearch } from '../../lib/nativeCopilotApply.js';
@@ -30,21 +45,44 @@
   let errorMessage = '';
   let actionMessage = '';
   let selectedResource = null;
-  let selectedParent = '';
+  let selectionRevision = 0;
   let details = null;
   let activeTab = 'discover';
-  let queryText = defaultElasticsearchQuery();
+  const defaultQuery = JSON.stringify({ query: { match_all: {} } }, null, 2);
+  let queryText = defaultQuery;
+  let startFrom = 0;
+  let history = [];
+  let fieldSearch = '';
   let queryFrom = 0;
   let querySize = 20;
-  let queryResult = null;
+  let result = null;
   let esDocumentId = '';
   let esDocumentBody = '{\n  \n}';
   let showDeleteConfirm = false;
   let pendingDeleteTarget = null;
-  let resourceSearch = '';
+  let showDocument = false;
+  let formError = '';
+  let templatesMounted = false;
+  let range = '';
+  let timeField = '@timestamp';
+  let raw = false;
+  let lastQuery = '';
+  let lastSize = 20;
+  let metadataError = '';
+  const tabs = { discover: 'Discover', index: '索引管理', templates: '模板管理', monitor: '集群监控', devtools: 'Dev Tools' };
   let sessionOverview = null;
-  let inspectorWidth = 320;
-  let resizingInspector = false;
+  let overviewError = '';
+  let overviewRevision = 0;
+  let view = emptyDiscoverView();
+  let chart = {};
+  let showDSL = true;
+  let lastConditions = '';
+  $: fields = discoverFields(indexMetadata?.mapping);
+  $: draft = { text: queryText, range, timeField, size: querySize, view };
+  $: conditions = discoverConditions(queryText, range, timeField, querySize, view);
+  $: outdated = !!result && conditions !== lastConditions;
+  $: storageKey = savedSearchKey(dbConfig, selectedResource);
+
   let devMethod = 'GET';
   let devPath = '/_cluster/health';
   let devBody = '';
@@ -55,24 +93,24 @@
 
   $: databaseType = dbConfig?.metadata?.db_type || 'elasticsearch';
   $: workspace = nativeDatabaseWorkspace(databaseType || 'elasticsearch');
-  $: queryHits = queryResult ? parseElasticsearchQueryHits(queryResult.content) : [];
-  $: filteredResources = filterNativeResources(resources, resourceSearch);
+  $: queryHits = result ? parseElasticsearchQueryHits(result) : [];
+  $: total = result?.total?.value ?? result?.total;
+  $: if (activeTab === 'templates') templatesMounted = true;
   $: clusterOverview = sessionOverview ? parseElasticsearchClusterOverview(sessionOverview.content) : null;
   $: indexMetadata = details ? parseElasticsearchIndexMetadata(details.content) : null;
-  $: bodyStyle = `grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) 6px ${inspectorWidth}px;`;
   $: if (sessionId) {
     copilotStore.setWorkspaceFocus(sessionId, {
       objectKind: selectedResource ? 'index' : '',
       objectName: selectedResource || '',
-      objectParent: selectedParent || '',
-      editorContent: activeTab === 'devtools' ? buildElasticsearchDevToolsQuery(devMethod, devPath, devBody) : queryText
+      objectParent: '',
+      editorContent: activeTab === 'devtools' ? editorContext(devMethod, devPath, devBody) : activeTab === 'templates' ? '' : queryText
     });
   }
 
   onMount(() => {
     loadResources();
     const handleApplyNative = (event) => {
-      if (!event?.detail || event.detail.sessionId !== sessionId) return;
+      if (saving || !event?.detail || event.detail.sessionId !== sessionId) return;
       const next = applyNativeArtifactToElasticsearch(event.detail.artifact, {
         selectedResource,
         activeTab,
@@ -86,8 +124,17 @@
         devPath,
         devBody
       });
-      selectedResource = next.selectedResource ?? selectedResource;
+      if (next.selectedResource && next.selectedResource !== selectedResource) selectResource(next.selectedResource);
+      if (event.detail.artifact?.type === 'native_mutation') {
+        showDocument = ['index_document', 'update_document'].includes(parseNativeMutationArtifact(event.detail.artifact.content).operation);
+      }
       activeTab = next.activeTab || activeTab;
+      if (next.activeTab === 'discover' && event.detail.artifact?.type !== 'native_mutation') {
+        view = emptyDiscoverView();
+        range = '';
+        startFrom = 0;
+        showDSL = true;
+      }
       queryText = next.queryText ?? queryText;
       esDocumentId = next.esDocumentId ?? esDocumentId;
       esDocumentBody = next.esDocumentBody ?? esDocumentBody;
@@ -102,7 +149,7 @@
     };
 
     const handleExecuteNative = async (event) => {
-      if (!event?.detail || event.detail.sessionId !== sessionId) return;
+      if (saving || !event?.detail || event.detail.sessionId !== sessionId) return;
       handleApplyNative(event);
       const artifact = event.detail.artifact;
       if (!artifact) return;
@@ -121,410 +168,473 @@
     window.addEventListener(COPILOT_APPLY_NATIVE, handleApplyNative);
     window.addEventListener(COPILOT_EXECUTE_NATIVE, handleExecuteNative);
     return () => {
-      stopInspectorResize();
       window.removeEventListener(COPILOT_APPLY_NATIVE, handleApplyNative);
       window.removeEventListener(COPILOT_EXECUTE_NATIVE, handleExecuteNative);
     };
   });
 
-  async function loadResources() {
+
+  function editorContext(method, path, body) {
+    try { return buildElasticsearchDevToolsQuery(method, path, body); }
+    catch { return JSON.stringify({ method, path, body }); }
+  }
+
+  async function refreshOverview() {
+    const revision = ++overviewRevision;
+    overviewError = '';
+    try {
+      const next = await window.wailsBindings.DescribeNativeDatabaseSession(sessionId);
+      if (revision === overviewRevision) sessionOverview = next;
+    } catch (e) {
+      if (revision !== overviewRevision) return;
+      sessionOverview = null;
+      overviewError = '集群概览读取失败 · ' + (e?.message || e);
+    }
+  }
+
+  async function loadResources(preferred = selectedResource) {
     if (!window.wailsBindings || !sessionId) return;
     loading = true;
     errorMessage = '';
+    const api = window.wailsBindings;
+    refreshOverview();
     try {
-      resources = await window.wailsBindings.ListNativeDatabaseResources(sessionId) || [];
-      if (typeof window.wailsBindings.DescribeNativeDatabaseSession === 'function') {
-        try {
-          sessionOverview = await window.wailsBindings.DescribeNativeDatabaseSession(sessionId);
-        } catch (_) {
-          sessionOverview = null;
-        }
-      }
-    } catch (error) {
-      errorMessage = `加载索引失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      loading = false;
-    }
+      resources = await api.ListNativeDatabaseResources(sessionId) || [];
+      const next = resources.find(r => r.name === preferred) || resources.find(r => !r.name.startsWith('.')) || resources[0];
+      await selectResource(next?.name || '');
+    } catch (e) {
+      errorMessage = '加载索引失败 · ' + (e?.message || e);
+    } finally { loading = false; }
   }
 
-  function startInspectorResize(event) {
-    event.preventDefault();
-    resizingInspector = true;
-    window.addEventListener('mousemove', handleInspectorResize);
-    window.addEventListener('mouseup', stopInspectorResize);
-  }
-
-  function handleInspectorResize(event) {
-    if (!resizingInspector) return;
-    const body = document.querySelector('.native-database-panel__body');
-    const bounds = body?.getBoundingClientRect?.();
-    if (!bounds) return;
-    inspectorWidth = Math.min(560, Math.max(240, Math.round(bounds.right - event.clientX)));
-  }
-
-  function stopInspectorResize() {
-    resizingInspector = false;
-    window.removeEventListener('mousemove', handleInspectorResize);
-    window.removeEventListener('mouseup', stopInspectorResize);
-  }
-
-  async function selectResource(resource) {
-    selectedParent = '';
-    if (!resource?.name || !window.wailsBindings || !sessionId) return;
-    selectedResource = resource.name;
-    loadingDetails = true;
-    errorMessage = '';
-    try {
-      details = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, '', resource.name);
-      queryText = defaultElasticsearchQuery(querySize, 0);
+  async function selectResource(name) {
+    const revision = ++selectionRevision;
+    if (name !== selectedResource) {
+      selectedResource = name;
       queryFrom = 0;
-      queryResult = null;
+      result = null;
+      startFrom = 0;
+      fieldSearch = '';
+      queryText = defaultQuery;
+      range = '';
+      timeField = '@timestamp';
+      raw = false;
+      view = emptyDiscoverView();
+      showDSL = true;
       esDocumentId = '';
-      esDocumentBody = '{\n  \n}';
-      devPath = `/${resource.name}/_search`;
-      activeTab = 'discover';
-    } catch (error) {
-      details = null;
-      errorMessage = `加载索引详情失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      loadingDetails = false;
+      esDocumentBody = '{}';
+      if (!devBody && devMethod === 'GET') devPath = name ? '/' + name + '/_search' : '/_cluster/health';
     }
+    details = null;
+    metadataError = '';
+    loadingDetails = !!name;
+    if (!name) return;
+    try {
+      const next = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, '', name);
+      if (revision === selectionRevision) details = next;
+    } catch (e) {
+      if (revision === selectionRevision) metadataError = '无法读取索引统计 · ' + (e?.message || e);
+    } finally { if (revision === selectionRevision) loadingDetails = false; }
   }
 
-  async function runElasticsearchQuery() {
-    if (!selectedResource || !window.wailsBindings?.ExecuteNativeDatabaseQuery) return;
+  function rememberRequest(entry) {
+    history = [entry, ...history.filter(item => item.method !== entry.method || item.path !== entry.path || item.body !== entry.body)].slice(0, 15);
+  }
+
+  function restoreRequest(event) {
+    const entry = history[event.currentTarget.value];
+    if (!entry) return;
+    devMethod = entry.method;
+    devPath = entry.path;
+    devBody = entry.body;
+    devResult = errorMessage = actionMessage = '';
+    event.currentTarget.value = '';
+  }
+
+  function restoreSearch(entry) {
+    queryText = entry.text;
+    view = entry.view;
+    range = entry.range;
+    timeField = entry.timeField;
+    querySize = entry.size;
+    startFrom = 0;
+    raw = false;
+    showDSL = true;
+    result = null;
+    errorMessage = actionMessage = '';
+  }
+
+  function changeView(next, run) {
+    if (saving) return;
+    if (next.timeline !== view.timeline || next.terms !== view.terms) showDSL = !(next.timeline || next.terms);
+    view = next;
+    raw = false;
+    if (run) runElasticsearchQuery(0);
+  }
+
+  function drillDown(item) {
+    if (outdated || saving) return;
+    const filters = view.filters.filter(f => !(f.field === item.field && f.op === item.op));
+    changeView({ ...view, filters: [...filters, item] }, true);
+  }
+
+  async function runElasticsearchQuery(from = startFrom, paging = false) {
+    if (!selectedResource || saving) return;
     saving = true;
-    errorMessage = '';
+    errorMessage = actionMessage = '';
+    const name = selectedResource;
     try {
-      const body = buildElasticsearchPagedQuery(queryText, queryFrom, querySize);
-      queryText = body;
-      queryResult = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', selectedResource, body);
-      activeTab = 'discover';
-    } catch (error) {
-      errorMessage = `查询失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      saving = false;
-    }
+      const size = paging ? lastSize : querySize;
+      const snapshot = discoverConditions(queryText, range, timeField, querySize, view);
+      const request = paging ? { body: buildElasticsearchPagedQuery(lastQuery, from, size), chart }
+        : buildDiscoverRequest(queryText, from, size, { range, field: timeField }, view);
+      const { body } = request;
+      const response = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', name, body);
+      rememberRequest({ method: 'POST', path: '/' + name + '/_search', body });
+      if (name !== selectedResource) return;
+      result = parsePreciseJSON(response.content);
+      queryFrom = from;
+      startFrom = from;
+      chart = request.chart;
+      if (!paging) lastConditions = snapshot;
+      lastQuery = body;
+      lastSize = size;
+    } catch (e) {
+      showDSL = true;
+      errorMessage = '查询失败 · ' + (e?.message || e);
+      result = null;
+    } finally { saving = false; }
   }
 
   async function runDevTools() {
-    if (!window.wailsBindings?.ExecuteNativeDatabaseQuery) return;
+    if (saving) return;
     saving = true;
+    errorMessage = actionMessage = devResult = '';
+    try {
+      const request = { method: devMethod, path: devPath, body: devBody };
+      const query = buildElasticsearchDevToolsQuery(devMethod, devPath, devBody);
+      const response = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', selectedResource || '', query);
+      rememberRequest(request);
+      actionMessage = response.summary;
+      devResult = prettyJson(response.content);
+    } catch (e) { errorMessage = '请求失败 · ' + (e?.message || e); }
+    finally { saving = false; }
+  }
+
+  function formatEditor() {
     errorMessage = '';
     try {
-      const query = buildElasticsearchDevToolsQuery(devMethod, devPath, devBody);
-      const result = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', selectedResource || '', query);
-      actionMessage = formatMutationMessage(result);
-      devResult = JSON.stringify(parseNativeResourceContent(result.content), null, 2);
-      activeTab = 'devtools';
-    } catch (error) {
-      errorMessage = `Dev Tools 失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      saving = false;
-    }
+      if (activeTab === 'devtools') devBody = prettyJson(devBody);
+      else queryText = prettyJson(queryText);
+    } catch (e) { errorMessage = e.message; }
   }
 
   async function mutateResource(operation, name, payload) {
-    if (!window.wailsBindings?.MutateNativeDatabaseResource) return;
+    if (saving || !name) return;
     saving = true;
-    errorMessage = '';
-    actionMessage = '';
+    errorMessage = actionMessage = formError = '';
     try {
-      const result = await window.wailsBindings.MutateNativeDatabaseResource(
-        sessionId, '', name || selectedResource || '', operation, payload
-      );
-      actionMessage = formatMutationMessage(result);
-      await loadResources();
-      if (selectedResource && operation !== NATIVE_DB_OPERATIONS.ES_DELETE_INDEX) {
-        await refreshSelectedResource();
-        if (activeTab === 'discover') await runElasticsearchQuery();
+      const response = await window.wailsBindings.MutateNativeDatabaseResource(sessionId, '', name, operation, payload);
+      actionMessage = formatMutationMessage(response);
+      showDocument = showCreateIndex = false;
+      if (operation === 'create_index' || operation === 'delete_index') {
+        newIndexName = '';
+        await loadResources(operation === 'create_index' ? name : selectedResource);
+      } else if (selectedResource === name) {
+        await selectResource(name);
+        // 写入后清掉可能尚未刷新的旧命中，避免对已删除的文档再次操作。
+        result = null;
       }
-      if (operation === NATIVE_DB_OPERATIONS.ES_DELETE_INDEX) {
-        selectedResource = null;
-        details = null;
-      }
-    } catch (error) {
-      errorMessage = `操作失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      saving = false;
-    }
+    } catch (e) {
+      const reason = '操作失败 · ' + (e?.message || e);
+      if (showDocument || showCreateIndex) formError = reason;
+      else errorMessage = reason;
+    } finally { saving = false; }
   }
 
-  async function refreshSelectedResource() {
-    if (!selectedResource) return;
-    details = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, '', selectedResource);
-  }
-
-  function requestDeleteDocument(id) {
-    pendingDeleteTarget = { kind: 'document', id };
-    showDeleteConfirm = true;
-  }
-
-  function requestDeleteIndex() {
-    pendingDeleteTarget = { kind: 'index', id: selectedResource };
-    showDeleteConfirm = true;
-  }
-
-  async function confirmDelete() {
+  function confirmDelete() {
+    const { name, id } = pendingDeleteTarget;
     showDeleteConfirm = false;
-    if (!pendingDeleteTarget) return;
-    if (pendingDeleteTarget.kind === 'index') {
-      await mutateResource(NATIVE_DB_OPERATIONS.ES_DELETE_INDEX, pendingDeleteTarget.id, '{}');
-    } else {
-      await mutateResource(
-        NATIVE_DB_OPERATIONS.ES_DELETE,
-        selectedResource,
-        buildElasticsearchDocumentPayload(pendingDeleteTarget.id, {}, NATIVE_DB_OPERATIONS.ES_DELETE)
-      );
-    }
     pendingDeleteTarget = null;
+    if (id == null) mutateResource(NATIVE_DB_OPERATIONS.ES_DELETE_INDEX, name, '{}');
+    else mutateResource(NATIVE_DB_OPERATIONS.ES_DELETE, name, JSON.stringify({ id }));
   }
 
-  function saveElasticsearchDocument(mode) {
-    const operation = mode === 'update' ? NATIVE_DB_OPERATIONS.ES_UPDATE : NATIVE_DB_OPERATIONS.ES_INDEX;
-    mutateResource(operation, selectedResource, buildElasticsearchDocumentPayload(esDocumentId, esDocumentBody, operation));
+  function openDocument(hit) {
+    esDocumentId = hit?.id || '';
+    esDocumentBody = stringify(hit?.document ?? {}, null, 2);
+    formError = '';
+    showDocument = true;
   }
 
-  function loadHitIntoEditor(hit) {
-    esDocumentId = hit.id || '';
-    esDocumentBody = JSON.stringify(hit.document ?? {}, null, 2);
-    activeTab = 'discover';
-  }
-
-  async function createIndex() {
-    const name = String(newIndexName || '').trim();
-    if (!name) {
-      errorMessage = '请输入索引名';
-      return;
-    }
-    showCreateIndex = false;
-    await mutateResource(NATIVE_DB_OPERATIONS.ES_CREATE_INDEX, name, newIndexBody || '{}');
-    newIndexName = '';
-  }
-
-  function formatDetails(content) {
-    try { return JSON.stringify(JSON.parse(content || '{}'), null, 2); } catch (_) { return content || '{}'; }
-  }
-
-  function nextPage() {
-    queryFrom += querySize;
-    runElasticsearchQuery();
-  }
-
-  function prevPage() {
-    queryFrom = Math.max(0, queryFrom - querySize);
-    runElasticsearchQuery();
+  function saveForm(operation) {
+    try {
+      const content = showDocument ? esDocumentBody : newIndexBody;
+      const body = JSON.parse(content);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请填写 JSON 对象');
+      if (showDocument) {
+        mutateResource(operation, selectedResource, buildElasticsearchDocumentPayload(esDocumentId.trim(), content, operation));
+      } else {
+        mutateResource(NATIVE_DB_OPERATIONS.ES_CREATE_INDEX, newIndexName.trim(), content);
+      }
+    } catch (e) { formError = e.message; }
   }
 </script>
 
-<section class="native-database-panel" aria-label={workspace.title} class:is-resizing={resizingInspector}>
-  <header class="native-database-panel__header native-database-panel__context">
-    <div>
-      <div class="native-database-panel__eyebrow">搜索 · {(databaseType || 'elasticsearch').toUpperCase()}</div>
-      <h3>{workspace.title}</h3>
-      <p>{dbConfig?.name || 'Elasticsearch 连接'} · {dbConfig?.host}:{dbConfig?.port}</p>
-      {#if clusterOverview}
-        <div class="native-database-panel__cluster">
-          <span class={`health-${clusterOverview.health}`}>健康 {clusterOverview.health}</span>
-          <span>集群 {clusterOverview.clusterName || '-'}</span>
-          <span>节点 {clusterOverview.nodeCount}</span>
-          <span>未分配 {clusterOverview.unassignedShards}</span>
-          <span>版本 {clusterOverview.version || '-'}</span>
-        </div>
-      {/if}
+<section class="db-workspace" aria-label={workspace.title}>
+  <header class="db-top native-database-panel__context">
+    <div class="db-identity">
+      <DatabaseTypeIcon {databaseType} size={21} />
+      <strong class="db-truncate">{dbConfig?.name || workspace.title}</strong>
     </div>
-    <div class="native-database-panel__header-actions">
-      <button type="button" class="native-database-panel__refresh" on:click={() => { showCreateIndex = true; }}>新建索引</button>
-      <button class="native-database-panel__refresh" type="button" on:click={loadResources} disabled={loading}>{loading ? '加载中…' : '刷新'}</button>
-    </div>
+    {#if clusterOverview}
+      <div class="db-row db-muted db-compact-hide">
+        <span class={'health ' + clusterOverview.health}>{clusterOverview.health}</span>
+        <span>{clusterOverview.clusterName}</span>
+        <span>{clusterOverview.version}</span>
+        <span>{clusterOverview.nodeCount} 节点</span>
+        <span>{clusterOverview.unassignedShards} 未分配分片</span>
+      </div>
+    {/if}
+    <button class="db-end" disabled={saving || loading} on:click={() => loadResources()}>刷新索引列表</button>
   </header>
+  <nav class="db-tabs" aria-label="Elasticsearch 功能">
+    {#each Object.entries(tabs) as [id, text]}
+      <button class:active={activeTab === id} aria-pressed={activeTab === id} on:click={() => {
+        activeTab = id;
+        errorMessage = actionMessage = '';
+      }}>{text}</button>
+    {/each}
+  </nav>
+  {#if errorMessage}<div class="db-note" role="alert">{errorMessage}</div>{/if}
+  {#if actionMessage}<div class="db-note" role="status">{actionMessage}</div>{/if}
 
-  <div class="native-database-panel__tabs">
-    <button type="button" class:active={activeTab === 'discover'} on:click={() => activeTab = 'discover'}>Discover</button>
-    <button type="button" class:active={activeTab === 'devtools'} on:click={() => activeTab = 'devtools'}>Dev Tools</button>
-    <button type="button" class:active={activeTab === 'index'} on:click={() => activeTab = 'index'} disabled={!selectedResource}>索引详情</button>
-  </div>
+  {#if templatesMounted}
+    <div class="templates" hidden={activeTab !== 'templates'}>
+      <ElasticsearchTemplates {sessionId} connection={dbConfig?.name || workspace.title} />
+    </div>
+  {/if}
 
-  <div class="native-database-panel__body" style={bodyStyle}>
-    <aside class="native-database-panel__list">
-      <label class="native-database-panel__search">
-        <span>过滤索引</span>
-        <input bind:value={resourceSearch} placeholder="按名称过滤" />
-      </label>
-      {#if loading}
-        <div class="native-database-panel__state">加载中…</div>
-      {:else}
-        <ul class="native-database-panel__tree">
-          {#each filteredResources as resource}
-            <li>
-              <button type="button" class="native-database-panel__resource" class:selected={selectedResource === resource.name} on:click={() => selectResource(resource)}>
-                {resource.name}
-              </button>
-            </li>
+  {#if activeTab === 'monitor'}
+    <ElasticsearchMonitor {sessionId} overview={clusterOverview} {overviewError} {refreshOverview} {resources} disabled={saving || loading}
+      onIndex={name => {
+        if (saving || loading) return;
+        selectResource(name);
+        activeTab = 'index';
+      }} />
+  {:else if activeTab === 'devtools'}
+    <main class="db-main">
+      <div class="db-stack">
+        <div class="db-row">
+          {#if history.length}
+            <select class="history" aria-label="本次会话历史" on:change={restoreRequest}>
+              <option value="">请求历史</option>
+              {#each history as item, i}<option value={i}>{i + 1} · {item.method} {item.path}</option>{/each}
+            </select>
+          {/if}
+          <select aria-label="HTTP 方法" bind:value={devMethod}><option>GET</option><option>POST</option><option>PUT</option><option>HEAD</option></select>
+          <input class="db-grow" bind:value={devPath} aria-label="请求路径" placeholder="/index/_search" />
+          <button class="db-primary" on:click={runDevTools} disabled={saving || !devPath}>{saving ? '执行中…' : '发送请求'}</button>
+        </div>
+        <div class="db-row">
+          {#each ['/_cluster/health','/_cat/indices?format=json','/_index_template', ...(selectedResource ? ['/' + selectedResource + '/_mapping'] : [])] as path}
+            <button class="db-link" on:click={() => { devMethod = 'GET'; devPath = path; devBody = ''; }}>{path}</button>
           {/each}
-        </ul>
-      {/if}
-    </aside>
-
-    <main class="native-database-panel__content">
-      {#if errorMessage}<div class="native-database-panel__state native-database-panel__error" role="alert">{errorMessage}</div>{/if}
-      {#if actionMessage}<div class="native-database-panel__state native-database-panel__success" role="status">{actionMessage}</div>{/if}
-
-      {#if activeTab === 'devtools'}
-        <div class="native-database-panel__query">
-          <div class="native-database-panel__devtools-bar">
-            <select bind:value={devMethod}><option>GET</option><option>POST</option><option>PUT</option><option>HEAD</option></select>
-            <input bind:value={devPath} placeholder="/index/_search" />
-            <button type="button" on:click={runDevTools} disabled={saving}>{saving ? '执行中…' : '发送'}</button>
-          </div>
-          <textarea bind:value={devBody} rows="8" placeholder="可选 JSON body" spellcheck="false"></textarea>
-          {#if devResult}<pre>{devResult}</pre>{/if}
         </div>
-      {:else if activeTab === 'index'}
-        {#if loadingDetails}
-          <div class="native-database-panel__state">读取索引…</div>
-        {:else if details && indexMetadata}
-          <div class="native-database-panel__details">
-            <strong>{selectedResource}</strong>
-            <span>{details.summary}</span>
-            <div class="native-database-panel__editor-actions">
-              <button type="button" on:click={() => mutateResource(NATIVE_DB_OPERATIONS.ES_REFRESH_INDEX, selectedResource, '{}')}>刷新索引</button>
-              <button type="button" class="danger" on:click={requestDeleteIndex}>删除索引</button>
-            </div>
-            <pre>{formatDetails(JSON.stringify(indexMetadata.mapping ?? {}))}</pre>
-          </div>
-        {:else}
-          <div class="native-database-panel__state">请先选择索引</div>
-        {/if}
-      {:else}
-        <div class="native-database-panel__query">
-          <div class="native-database-panel__query-header">
-            <strong>{selectedResource || '请选择索引'}</strong>
-            <div class="native-database-panel__editor-actions">
-              <label>from <input type="number" min="0" bind:value={queryFrom} style="width:72px" /></label>
-              <label>size <input type="number" min="1" max="100" bind:value={querySize} style="width:72px" /></label>
-              <button type="button" on:click={runElasticsearchQuery} disabled={!selectedResource || saving}>{saving ? '执行中…' : '执行查询'}</button>
-            </div>
-          </div>
-          <textarea bind:value={queryText} spellcheck="false" rows="8"></textarea>
-          {#if queryResult}
-            <div class="native-database-panel__query-summary">{queryResult.summary}</div>
-            <div class="native-database-panel__editor-actions">
-              <button type="button" on:click={prevPage} disabled={queryFrom <= 0 || saving}>上一页</button>
-              <button type="button" on:click={nextPage} disabled={saving || queryHits.length < querySize}>下一页</button>
-            </div>
-            <ul class="native-database-panel__hits">
-              {#each queryHits as hit}
-                <li>
-                  <div class="native-database-panel__hit-head">
-                    <code>{hit.id || '(auto id)'}</code>
-                    <div class="native-database-panel__hit-actions">
-                      <button type="button" on:click={() => loadHitIntoEditor(hit)}>编辑</button>
-                      {#if hit.id}<button type="button" class="danger" on:click={() => requestDeleteDocument(hit.id)}>删除</button>{/if}
-                    </div>
-                  </div>
-                  <pre>{formatDetails(JSON.stringify(hit.document ?? {}))}</pre>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-          {#if selectedResource}
-            <div class="native-database-panel__editor">
-              <h4>写入 / 更新文档</h4>
-              <label><span>文档 ID（可留空自动生成）</span><input bind:value={esDocumentId} placeholder="_id" /></label>
-              <textarea bind:value={esDocumentBody} rows="8" spellcheck="false"></textarea>
-              <div class="native-database-panel__editor-actions">
-                <button type="button" on:click={() => saveElasticsearchDocument('index')} disabled={saving}>写入文档</button>
-                <button type="button" on:click={() => saveElasticsearchDocument('update')} disabled={saving || !esDocumentId}>更新文档</button>
-              </div>
-            </div>
-          {/if}
-        </div>
-      {/if}
+        <div class="db-row"><strong>请求体</strong><span class="db-muted">JSON · 可选</span><button class="db-link db-end" disabled={!devBody} on:click={formatEditor}>格式化</button></div>
+        <JsonEditor bind:value={devBody} label="请求体" run={runDevTools} />
+        <strong>响应</strong>
+        {#if devResult}<pre>{devResult}</pre>{:else}<span class="db-muted">在编辑器中按 ⌘ / Ctrl + Enter 发送请求</span>{/if}
+      </div>
     </main>
-
-    <div class="native-database-panel__splitter" role="separator" on:mousedown={startInspectorResize}></div>
-    <aside class="native-database-panel__inspector">
-      <h4>对象信息</h4>
-      <dl>
-        <div><dt>索引</dt><dd>{selectedResource || '-'}</dd></div>
-        {#if indexMetadata}
-          <div><dt>健康</dt><dd>{indexMetadata.health}</dd></div>
-          <div><dt>文档</dt><dd>{indexMetadata.docsCount}</dd></div>
-          <div><dt>大小</dt><dd>{indexMetadata.storeSize}</dd></div>
+  {:else if activeTab !== 'templates'}
+    <div class="db-split">
+      <ResourceBrowser items={resources} selected={selectedResource} {loading} label="索引" disabled={saving || loading} onSelect={selectResource}>
+        <button class="db-link" disabled={saving} on:click={() => { formError = ''; showCreateIndex = true; }}>新建索引</button>
+      </ResourceBrowser>
+      <main class="db-main">
+        {#if !selectedResource}
+          <div class="db-empty">{loading ? '正在加载索引…' : '没有可用索引，可新建索引或打开模板管理。'}</div>
+        {:else if activeTab === 'index'}
+          <section class="db-stack native-database-panel__inspector">
+            <div class="db-row">
+              <strong class="db-grow">{selectedResource}</strong>
+              {#key selectedResource}
+                <ElasticsearchAnalyzer {sessionId} index={selectedResource} {fields} />
+              {/key}
+              <button disabled={saving} on:click={() => mutateResource(NATIVE_DB_OPERATIONS.ES_REFRESH_INDEX, selectedResource, '{}')}>刷新索引</button>
+              <button class="db-danger" disabled={saving} on:click={() => { pendingDeleteTarget = { name: selectedResource }; showDeleteConfirm = true; }}>删除索引</button>
+            </div>
+            {#if loadingDetails}<span class="db-muted">正在加载统计…</span>
+            {:else if metadataError}<div class="db-note" role="alert">{metadataError}</div>
+            {:else if indexMetadata}
+              <div class="db-row db-muted">
+                <span class={'health ' + indexMetadata.health}>{indexMetadata.health}</span>
+                <span>{indexMetadata.status}</span><span>{indexMetadata.docsCount} 文档</span>
+                <span>{indexMetadata.storeSize}</span>
+                <span>主分片 {indexMetadata.primaries}</span><span>副本 {indexMetadata.replicas}</span>
+              </div>
+              {#if indexMetadata.mapping?.mappings?.properties}
+                <div class="db-row">
+                  <strong>字段</strong>
+                  <input class="db-end" type="search" aria-label="搜索字段" placeholder="按字段名搜索" bind:value={fieldSearch} />
+                </div>
+                <div class="fields">
+                  <table class="db-table">
+                    <thead><tr><th>字段名</th><th>类型</th><th>子字段</th></tr></thead>
+                    <tbody>
+                      {#each Object.entries(indexMetadata.mapping.mappings.properties).filter(([field]) => field.toLowerCase().includes(fieldSearch.toLowerCase())) as [field, def]}
+                        <tr><td><code>{field}</code></td><td>{def.type || 'object'}</td><td>{Object.keys(def.fields || def.properties || {}).join(', ') || '—'}</td></tr>
+                      {:else}<tr><td colspan="3">没有匹配的字段</td></tr>{/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
+              <strong>字段映射 · Mapping</strong>
+              <pre>{JSON.stringify(indexMetadata.mapping, null, 2)}</pre>
+            {/if}
+          </section>
+        {:else}
+          <div class="db-stack">
+            <div class="db-row">
+              <strong class="db-grow">{selectedResource}</strong>
+              {#if details}<span class="db-muted">{details.summary}</span>{/if}
+              <button disabled={saving} on:click={() => openDocument()}>写入文档</button>
+            </div>
+            {#if metadataError}<div class="db-note caution">字段选项暂不可用 · {metadataError}</div>{/if}
+            {#key selectedResource}
+              <ElasticsearchDiscoverTools {fields} {draft} {storageKey} disabled={saving || loading}
+                onChange={changeView} onRestore={restoreSearch} />
+            {/key}
+            <div class="db-row">
+              <button class="db-link" aria-expanded={showDSL} on:click={() => showDSL = !showDSL}>{showDSL ? '▾' : '▸'} 查询 DSL</button>
+              {#if showDSL}<button class="db-link" on:click={formatEditor}>格式化</button>{/if}
+              <div class="db-end"></div>
+              {#if range}<input class="time-field" aria-label="时间字段" bind:value={timeField} />{/if}
+              <select aria-label="时间范围" bind:value={range}>
+                <option value="">全部时间</option><option value="15m">最近 15 分钟</option>
+                <option value="1h">最近 1 小时</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option>
+              </select>
+              <label>起始<input class="page-start" type="number" min="0" max={ES_MAX_FROM} bind:value={startFrom} /></label>
+              <select aria-label="每页条数" bind:value={querySize}>
+                {#each [10,20,50,100] as size}<option value={size}>{size} 条 / 页</option>{/each}
+              </select>
+              <button class="db-primary" disabled={saving} on:click={() => runElasticsearchQuery()}>{saving ? '执行中…' : '执行查询'}</button>
+            </div>
+            <div hidden={!showDSL}>
+              <JsonEditor bind:value={queryText} label="查询 DSL" height="148px" run={() => runElasticsearchQuery()} />
+            </div>
+            {#if result}
+              {#if outdated}<div class="db-note">条件已修改，当前仍显示上次结果。请重新执行查询。</div>{/if}
+              {#if result.raw?.timed_out || result.raw?._shards?.failed}
+                <div class="db-note caution">查询超时或部分分片失败，结果可能不完整。请查看原始响应。</div>
+              {/if}
+              {#if !raw && (chart.trend || chart.top)}
+                {#key result}
+                  <ElasticsearchCharts {chart} aggregations={result.raw?.aggregations} disabled={saving || outdated} onFilter={drillDown} />
+                {/key}
+              {/if}
+              <div class="db-row">
+                <strong>{total ?? queryHits.length}{result.total?.relation === 'gte' ? '+' : ''} 条命中</strong>
+                {#if result.raw?.took != null}<code>{result.raw.took} ms</code>{/if}
+                <button class="db-link" on:click={() => raw = !raw}>{raw ? '文档列表' : '原始响应'}</button>
+                <button class="db-end" on:click={() => runElasticsearchQuery(Math.max(0, queryFrom - lastSize), true)} disabled={!queryFrom || saving || outdated}>上一页</button>
+                <span class="db-muted">{queryFrom + (queryHits.length ? 1 : 0)}–{queryFrom + queryHits.length}</span>
+                <button on:click={() => runElasticsearchQuery(queryFrom + lastSize, true)} disabled={saving || outdated || !canPageElasticsearch(result, queryFrom, lastSize)}>下一页</button>
+              </div>
+              {#if queryFrom >= ES_MAX_FROM}<span class="db-muted">已到分页上限，请缩小查询范围。</span>{/if}
+              {#if raw}
+                <details><summary>实际查询请求 · POST /{selectedResource}/_search</summary><pre>{lastQuery}</pre></details>
+                <pre>{stringify(result.raw ?? result, null, 2)}</pre>
+              {:else}
+                <div class="results" style:--columns={view.columns.length}>
+                  {#if view.columns.length}
+                    <div class="columns heading">
+                      <span>文档 ID</span>
+                      {#each view.columns as name}<span class="db-truncate" title={name}>{name}</span>{/each}
+                    </div>
+                  {/if}
+                  {#each queryHits as hit}
+                    <details>
+                      <summary class:columns={view.columns.length}>
+                        <code class="db-truncate" title={hit.id}>{hit.id}</code>
+                        {#if view.columns.length}
+                          {#each view.columns as name}
+                            {@const cell = columnText(hit.document, name)}
+                            <span class="db-truncate" title={cell}>{cell}</span>
+                          {/each}
+                        {:else}
+                          <span class="db-muted">{stringify(hit.document).slice(0, 150)}</span>
+                        {/if}
+                      </summary>
+                      <pre>{stringify(hit.document, null, 2)}</pre>
+                      <div class="db-row">
+                        <button class="db-link" disabled={saving} on:click={() => openDocument(hit)}>编辑</button>
+                        <button class="db-danger" disabled={saving || !hit.id} on:click={() => {
+                          pendingDeleteTarget = { name: selectedResource, id: hit.id };
+                          showDeleteConfirm = true;
+                        }}>删除</button>
+                      </div>
+                    </details>
+                  {:else}<div class="db-empty">没有命中文档，可查看原始响应或调整查询。</div>{/each}
+                </div>
+              {/if}
+            {:else}
+              <span class="db-muted">按 ⌘ / Ctrl + Enter 执行查询。翻页由工具栏控制。</span>
+            {/if}
+          </div>
         {/if}
-      </dl>
-    </aside>
-  </div>
+      </main>
+    </div>
+  {/if}
 </section>
 
-{#if showCreateIndex}
-  <div class="native-database-panel__modal" role="dialog">
-    <div class="native-database-panel__modal-card">
-      <h4>新建索引</h4>
-      <label><span>索引名</span><input bind:value={newIndexName} /></label>
-      <label><span>settings / mappings JSON</span><textarea bind:value={newIndexBody} rows="8"></textarea></label>
-      <div class="native-database-panel__editor-actions">
-        <button type="button" on:click={() => { showCreateIndex = false; }}>取消</button>
-        <button type="button" on:click={createIndex} disabled={saving}>创建</button>
-      </div>
-    </div>
-  </div>
+{#if showDeleteConfirm}
+  <ConfirmDialog isOpen title="确认删除"
+    message={'确定删除索引 ' + pendingDeleteTarget.name + (pendingDeleteTarget.id != null ? ' 中的文档 ' + pendingDeleteTarget.id : ' 和其中所有文档') + '？操作无法撤销。'}
+    confirmText="删除" type="danger" onConfirm={confirmDelete} onCancel={() => showDeleteConfirm = false} />
 {/if}
 
-<ConfirmDialog
-  isOpen={showDeleteConfirm}
-  title="确认删除"
-  message={pendingDeleteTarget?.kind === 'index'
-    ? `确定删除索引 ${pendingDeleteTarget?.id || ''} 吗？此操作不可恢复。`
-    : `确定删除文档 ${pendingDeleteTarget?.id || ''} 吗？`}
-  confirmText="删除"
-  type="danger"
-  onConfirm={confirmDelete}
-  onCancel={() => { showDeleteConfirm = false; pendingDeleteTarget = null; }}
-/>
+{#if showCreateIndex || showDocument}
+  <Dialog isOpen size="lg" title={showCreateIndex ? '新建索引' : '文档编辑 · ' + selectedResource}
+    onClose={() => { if (!saving) showDocument = showCreateIndex = false; }}>
+    <div class="db-form">
+      {#if formError}<div class="db-note" role="alert">{formError}</div>{/if}
+      {#if showCreateIndex}
+        <label>索引名<input bind:value={newIndexName} /></label>
+        <JsonEditor label="索引设置" bind:value={newIndexBody} height="280px" />
+        <button class="db-primary db-end" disabled={saving || !newIndexName.trim()} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_CREATE_INDEX)}>创建索引</button>
+      {:else}
+        <label>文档 ID<input bind:value={esDocumentId} placeholder="留空自动生成" /></label>
+        <JsonEditor label="文档内容" bind:value={esDocumentBody} height="300px" />
+        <div class="db-row">
+          <button class="db-end" disabled={saving || !esDocumentId.trim()} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_UPDATE)}>部分更新</button>
+          <button class="db-primary" disabled={saving} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_INDEX)}>{esDocumentId.trim() ? '覆盖写入' : '写入文档'}</button>
+        </div>
+      {/if}
+    </div>
+  </Dialog>
+{/if}
 
 <style>
-  .native-database-panel { height: 100%; display: flex; flex-direction: column; overflow: hidden; background: #f7f8f5; color: #1d2935; }
-  .native-database-panel__header { display: flex; justify-content: space-between; gap: 16px; padding: 12px 20px; background: #fff; border-bottom: 1px solid #d9e0e4; }
-  .native-database-panel__header-actions { display: flex; gap: 8px; align-items: start; }
-  .native-database-panel__eyebrow { color: var(--accent-primary); font-size: 11px; font-weight: 750; letter-spacing: .08em; }
-  h3 { margin: 3px 0 4px; font-size: 18px; }
-  p { margin: 0; color: #6d7783; font-size: 12px; }
-  .native-database-panel__cluster { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .native-database-panel__cluster span { padding: 2px 8px; border-radius: 999px; border: 1px solid #d9e0e4; background: #eff6f5; font-size: 11px; color: #0e6674; }
-  .health-red { background: #fef2f2 !important; color: #b91c1c !important; }
-  .health-yellow { background: #fffbeb !important; color: #b45309 !important; }
-  .native-database-panel__refresh, .native-database-panel__editor-actions button, .native-database-panel__devtools-bar button, .native-database-panel__hit-actions button {
-    min-height: 32px; padding: 0 12px; border: 1px solid #d9e0e4; border-radius: 5px; background: #fff; cursor: pointer;
-  }
-  .danger { color: #b91c1c; }
-  .native-database-panel__tabs { display: flex; gap: 4px; padding: 8px 16px 0; background: #fff; border-bottom: 1px solid #d9e0e4; }
-  .native-database-panel__tabs button { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; color: #6d7783; }
-  .native-database-panel__tabs button.active { color: #0e6674; border-bottom: 2px solid #0e6674; }
-  .native-database-panel__body { min-height: 0; flex: 1; display: grid; overflow: hidden; }
-  .native-database-panel__list, .native-database-panel__content, .native-database-panel__inspector { overflow: auto; padding: 12px; background: #fff; }
-  .native-database-panel__list { border-right: 1px solid #d9e0e4; }
-  .native-database-panel__search { display: grid; gap: 4px; font-size: 11px; color: #6d7783; margin-bottom: 8px; }
-  .native-database-panel__search input, .native-database-panel__query textarea, .native-database-panel__editor input, .native-database-panel__editor textarea, .native-database-panel__devtools-bar input, .native-database-panel__modal input, .native-database-panel__modal textarea, .native-database-panel__query-header input {
-    border: 1px solid #d9e0e4; border-radius: 4px; padding: 8px; width: 100%; box-sizing: border-box;
-  }
-  .native-database-panel__tree { list-style: none; margin: 0; padding: 0; }
-  .native-database-panel__resource { width: 100%; text-align: left; border: 0; background: transparent; padding: 8px; border-radius: 4px; cursor: pointer; }
-  .native-database-panel__resource.selected { background: #eff6f5; color: #0e6674; }
-  .native-database-panel__splitter { cursor: col-resize; background: #e7ecee; }
-  .native-database-panel__state { padding: 12px; border: 1px dashed #d9e0e4; border-radius: 6px; color: #6d7783; margin-bottom: 8px; }
-  .native-database-panel__error { color: #dc2626; border-color: #dc2626; }
-  .native-database-panel__success { color: #047857; border-color: #059669; }
-  .native-database-panel__query, .native-database-panel__editor, .native-database-panel__details { display: grid; gap: 10px; }
-  .native-database-panel__query-header, .native-database-panel__editor-actions, .native-database-panel__devtools-bar, .native-database-panel__hit-head, .native-database-panel__hit-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .native-database-panel__devtools-bar { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; }
-  .native-database-panel__hits { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-  pre { margin: 0; padding: 10px; background: #f7f8f5; border-radius: 6px; overflow: auto; font-size: 11px; }
-  .native-database-panel__inspector h4 { margin: 0 0 12px; font-size: 11px; color: #31414d; }
-  .native-database-panel__inspector dl { display: grid; gap: 10px; margin: 0; }
-  .native-database-panel__inspector dt { color: #7b8791; font-size: 11px; }
-  .native-database-panel__inspector dd { margin: 0; font-size: 12px; }
-  .native-database-panel__modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: grid; place-items: center; z-index: 80; }
-  .native-database-panel__modal-card { width: min(480px, 92vw); background: #fff; border-radius: 10px; padding: 16px; display: grid; gap: 10px; }
+  .templates { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+  .health { font: 12px var(--mono); }
+  .health::before { content: ''; display: inline-block; border-radius: 50%; width: 7px; height: 7px; background: currentColor; margin-right: 6px; }
+  .green { color: var(--ops-success); }
+  .yellow { color: var(--ops-warn); }
+  .red { color: var(--ops-alert); }
+  .time-field { width: 125px; }
+  .history { width: 112px; }
+  .page-start { width: 68px; }
+  .fields { max-height: 280px; overflow: auto; }
+  .fields th { position: sticky; top: 0; }
+  .results { overflow-x: auto; }
+  .results .columns { display: grid; grid-template-columns: 135px repeat(var(--columns), minmax(145px, 1fr)); gap: 12px;
+    min-width: calc(155px + var(--columns) * 157px); padding: 9px 10px; font-size: 12px; }
+  .columns::-webkit-details-marker { display: none; }
+  .columns code::before { content: '▸ '; }
+  details[open] .columns code::before { content: '▾ '; }
+  .heading { background: var(--bg-tertiary); color: var(--muted); font-weight: 600; }
+  summary { overflow-wrap: anywhere; }
+  summary code { color: var(--teal); margin-right: 10px; }
 </style>

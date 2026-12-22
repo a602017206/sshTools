@@ -237,7 +237,9 @@ func skipToNewline(reader *bufio.Reader) {
 
 func SQLFilePreamble(dbType, database, schema string) string {
 	switch strings.ToLower(strings.TrimSpace(dbType)) {
-	case "mysql":
+	case "sqlite":
+		return ""
+	case "mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks", "clickhouse":
 		if strings.TrimSpace(database) == "" {
 			return ""
 		}
@@ -247,7 +249,7 @@ func SQLFilePreamble(dbType, database, schema string) string {
 			return ""
 		}
 		return "ALTER SESSION SET CURRENT_SCHEMA = " + quoteSQLIdent(schema, '"')
-	case "postgresql", "kingbase", "opengauss":
+	case "postgresql", "kingbase", "opengauss", "cockroachdb", "yugabytedb", "duckdb":
 		if strings.TrimSpace(schema) == "" {
 			return ""
 		}

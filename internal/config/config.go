@@ -20,7 +20,13 @@ type ConnectionConfig struct {
 	KeyPath  string            `json:"key_path,omitempty"`
 	Tags     []string          `json:"tags,omitempty"`
 	Metadata map[string]string `json:"metadata,omitempty"`
-	Type     string            `json:"type,omitempty"` // "ssh", "database", "docker"
+	Type     string            `json:"type,omitempty"` // "ssh", "database", "docker", "tunnel"
+
+	// TunnelRules 仅隧道连接使用，其他类型留空。
+	TunnelRules []TunnelRule `json:"tunnel_rules,omitempty"`
+
+	// TunnelPassword 是运行时使用的内存凭据，不落盘、不参与序列化。
+	TunnelPassword string `json:"-"`
 }
 
 // AppConfig represents application configuration

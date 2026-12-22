@@ -101,6 +101,19 @@ func TestJdbcGatewayExecuteQueryConvertsRows(t *testing.T) {
 	}
 }
 
+func TestJdbcGatewayPreservesNullAndEmptyText(t *testing.T) {
+	client := &fakeJdbcAgentClient{queryResult: &jdbcproto.QueryResult{
+		Rows: []*jdbcproto.Row{{Values: []string{"", "", "ok"}, NullIndices: []uint32{1, 99}}},
+	}}
+	result, err := NewJdbcGatewayService(client, "secret").ExecuteQuery(context.Background(), "db-test", "SELECT '', NULL, 'ok'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := result.Rows[0]; row[0] != "" || row[1] != nil || row[2] != "ok" {
+		t.Fatalf("row %#v", row)
+	}
+}
+
 func TestJdbcGatewayExecuteQueryStripsTrailingSemicolons(t *testing.T) {
 	client := &fakeJdbcAgentClient{
 		queryResult: &jdbcproto.QueryResult{Columns: []string{"ID"}},

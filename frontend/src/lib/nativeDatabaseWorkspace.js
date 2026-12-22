@@ -23,7 +23,7 @@ const workspaceByType = {
     title: 'Elasticsearch 索引',
     resourceLabel: '索引',
     childLabel: '',
-    description: '选择索引查看 mapping 与数据量；查询页签可执行 DSL。',
+    description: '检索文档、管理索引和模板，支持 DSL 及模板模拟。',
     canExpand: false,
     canDescribe: true,
     canQuery: true,
@@ -72,25 +72,34 @@ const workspaceByType = {
     title: 'Kafka Topic',
     resourceLabel: 'Topic',
     childLabel: '',
-    description: '可查看 Topic 分区元数据；不消费或生产消息。',
+    description: '按分区和位点调试消息，支持本地模拟与真实收发。',
     canExpand: false,
-    canDescribe: true
+    canDescribe: true,
+    canQuery: true,
+    canWrite: true,
+    canSearchResources: true
   },
   rocketmq: {
     title: 'RocketMQ Topic',
     resourceLabel: 'Topic',
     childLabel: '',
-    description: '通过 NameServer 浏览 Topic；不生产或消费消息。',
+    description: '按 Broker 和队列调试消息，支持本地模拟与真实收发。',
     canExpand: false,
-    canDescribe: true
+    canDescribe: true,
+    canQuery: true,
+    canWrite: true,
+    canSearchResources: true
   },
   rabbitmq: {
     title: 'RabbitMQ 队列',
     resourceLabel: 'Queue',
     childLabel: '',
-    description: '浏览 Queue 与基础指标；不生产或消费消息。',
+    description: '支持本地模拟、消息投递与重新入队取样。',
     canExpand: false,
-    canDescribe: true
+    canDescribe: true,
+    canQuery: true,
+    canWrite: true,
+    canSearchResources: true
   }
 };
 

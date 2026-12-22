@@ -1,6 +1,9 @@
 package config
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type DatabaseConfig struct {
 	Host            string
@@ -31,13 +34,38 @@ type ColumnSchema struct {
 	Description   string `json:"description"`
 }
 
+// JDBCDriverID 将兼容协议映射到实际安装的驱动，连接仍保留原始产品类型。
+func JDBCDriverID(dbType string) string {
+	dbType = strings.ToLower(strings.TrimSpace(dbType))
+	switch dbType {
+	case "tidb", "oceanbase", "doris", "starrocks":
+		return "mysql"
+	case "cockroachdb", "yugabytedb":
+		return "postgresql"
+	default:
+		return dbType
+	}
+}
+
 func GetDefaultPort(dbType string) int {
 	switch dbType {
-	case "mysql":
+	case "tidb":
+		return 4000
+	case "oceanbase":
+		return 2881
+	case "doris", "starrocks":
+		return 9030
+	case "clickhouse":
+		return 8123
+	case "cockroachdb":
+		return 26257
+	case "yugabytedb":
+		return 5433
+	case "mysql", "mariadb":
 		return 3306
 	case "postgresql":
 		return 5432
-	case "sqlite":
+	case "sqlite", "duckdb":
 		return 0
 	case "oracle":
 		return 1521

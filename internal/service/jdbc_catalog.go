@@ -187,6 +187,7 @@ func (s *DriverCatalogService) ListDriversWithInstallStatus() ([]DriverView, err
 			}
 		}
 		drivers = append(drivers, DriverView{
+			Category:           driver.Category,
 			ID:                 driver.ID,
 			Name:               driver.Name,
 			RecommendedVersion: driver.RecommendedVersion,

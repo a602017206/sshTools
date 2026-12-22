@@ -1,3 +1,4 @@
+import { quoteTextLiteral } from './tableQueryBuilder.js';
 import { typeAcceptsLength } from './columnTypeOptions.js';
 
 function quoteIdentifier(value, databaseType) {
@@ -6,7 +7,7 @@ function quoteIdentifier(value, databaseType) {
 }
 
 function isSchemaScoped(databaseType) {
-  return ['postgresql', 'kingbase', 'opengauss', 'oracle'].includes(String(databaseType).toLowerCase());
+  return ['postgresql', 'kingbase', 'opengauss', 'oracle', 'duckdb', 'sqlite'].includes(String(databaseType).toLowerCase());
 }
 
 function qualifiedTableName({ databaseType, databaseName, schemaName, tableName }) {
@@ -26,17 +27,23 @@ function fieldType(field, databaseType) {
   const skipLength = (['postgresql', 'kingbase', 'opengauss'].includes(dialect)
     && /^(BIGINT|INT|INTEGER|SMALLINT|TIMESTAMP|DATE|BOOLEAN|TEXT)$/i.test(type))
     || (dialect === 'oracle' && /^(TIMESTAMP|DATE|CLOB|BLOB)$/i.test(type));
+  if (['sqlite', 'duckdb'].includes(dialect) && !['VARCHAR', 'DECIMAL', 'NUMERIC', 'CHAR'].includes(type)) return type;
   if (!length || skipLength) return type;
   return typeAcceptsLength(type) ? `${type}(${length})` : type;
 }
 
 export function buildCreateTableSQL({ databaseType, databaseName = '', schemaName = '', tableName, fields = [] }) {
   const dialect = String(databaseType).toLowerCase();
-  if (!['mysql', 'postgresql', 'kingbase', 'oracle'].includes(dialect)) return '';
+  if (!['mysql', 'postgresql', 'kingbase', 'opengauss', 'oracle', 'sqlite', 'duckdb'].includes(dialect)) return '';
   const validFields = fields.filter(field => String(field?.name || '').trim());
   if (!String(tableName || '').trim() || !validFields.length) return '';
 
-  const definitions = validFields.map(field => `${quoteIdentifier(field.name.trim(), dialect)} ${fieldType(field, dialect)}${field.nullable ? '' : ' NOT NULL'}${String(field.defaultValue || '').trim() ? ` DEFAULT ${String(field.defaultValue).trim()}` : ''}`);
+  const definitions = validFields.map(field => {
+    const value = String(field.defaultValue || '').trim();
+    const identity = dialect === 'mysql' && field.autoIncrement ? ' AUTO_INCREMENT' : '';
+    const comment = dialect === 'mysql' && field.comment ? ' COMMENT ' + quoteTextLiteral(field.comment, dialect) : '';
+    return `${quoteIdentifier(field.name.trim(), dialect)} ${fieldType(field, dialect)}${field.nullable && !field.primary ? '' : ' NOT NULL'}${value ? ' DEFAULT ' + value : ''}${identity}${comment}`;
+  });
   const primary = validFields.filter(field => field.primary).map(field => quoteIdentifier(field.name.trim(), dialect));
   if (primary.length) definitions.push(`PRIMARY KEY (${primary.join(', ')})`);
   return `CREATE TABLE ${qualifiedTableName({ databaseType: dialect, databaseName, schemaName, tableName: tableName.trim() })} (\n${definitions.map(definition => `  ${definition}`).join(',\n')}\n);`;

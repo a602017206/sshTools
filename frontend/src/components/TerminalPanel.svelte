@@ -6,6 +6,7 @@
   import TableStructurePanel from './TableStructurePanel.svelte';
   import NativeDatabasePanel from './NativeDatabasePanel.svelte';
   import DockerWorkspace from './DockerWorkspace.svelte';
+  import TunnelWorkspace from './TunnelWorkspace.svelte';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
   import BatchExecuteDialog from './BatchExecuteDialog.svelte';
   import {
@@ -198,6 +199,28 @@
     activeSessionIdStore.set(sessionId);
   }
 
+  /** 打开隧道管理标签页；关闭标签页不会停止隧道。 */
+  export function openTunnelSession({ asset, sessionId }) {
+    if (!asset || !sessionId) return;
+    if ($connectionsStore.has(sessionId)) {
+      activeSessionIdStore.set(sessionId);
+      return;
+    }
+    connectionsStore.update(conns => {
+      conns.set(sessionId, {
+        sessionId,
+        connection: asset,
+        connected: true,
+        createdAt: Date.now(),
+        lastActivity: Date.now(),
+        type: 'tunnel',
+        panelType: 'tunnel-workspace'
+      });
+      return conns;
+    });
+    activeSessionIdStore.set(sessionId);
+  }
+
   /** 打开 Docker 会话：只建标签，ConnectDocker 由 DockerWorkspace 挂载后发起，不走 ConnectSSH */
   export function openDockerSession({ asset, sessionId }) {
     if (!asset || !sessionId) return;
@@ -384,7 +407,7 @@
       databaseName,
       schemaName,
       initialQuery,
-      tabName: '查询'
+      tabName: `查询 ${databaseQuerySequence}`
     };
 
     connectionsStore.update(conns => {
@@ -402,6 +425,16 @@
 
     const dbPart = databaseName || '__default__';
     const schemaPart = schemaName || '__default__';
+    if (mode === 'design') {
+      const opened = [...$connectionsStore.values()].find(tab =>
+        tab.panelType === 'database-table-designer' && tab.designerMode === 'design' &&
+        tab.dbSessionId === sessionId && tab.databaseName === databaseName &&
+        tab.schemaName === schemaName && tab.tableName === tableName);
+      if (opened) {
+        activeSessionIdStore.set(opened.sessionId);
+        return;
+      }
+    }
     const panelId = mode === 'create'
       ? `dbdesigner_${sessionId}_${Date.now()}_${++databaseDesignerSequence}`
       : `dbdesigner_${sessionId}_${dbPart}_${schemaPart}_${tableName}`;
@@ -433,6 +466,17 @@
       return conns;
     });
     activeSessionIdStore.set(panelId);
+  }
+
+  function onTableCreated(id, tableName) {
+    connectionsStore.update(conns => {
+      const tab = conns.get(id);
+      if (tab?.designerMode === 'create') {
+        const displayName = [tab.databaseName, tab.schemaName, tableName].filter(Boolean).join('.');
+        conns.set(id, { ...tab, designerMode: 'design', tableName, tabName: '设计 · ' + displayName });
+      }
+      return conns;
+    });
   }
 
   // 当会话列表更新时，更新全局 terminalRefs
@@ -739,6 +783,8 @@
           console.error('Failed to close docker exec session:', error);
         }
       }
+    } else if (session?.type === 'tunnel') {
+      // 隧道标签页只是管理入口：关闭标签页不停止隧道，也不关闭后台 SSH 连接
     } else if (closeBackend && session?.type === 'docker') {
       const { CloseDocker } = window.wailsBindings || {};
       if (typeof CloseDocker === 'function') {
@@ -1725,6 +1771,8 @@
       />
             {:else if session.type === 'database' && session.panelType === 'database-table'}
               <DatabaseTablePanel
+                panelId={session.sessionId}
+                on:database:new-query={(event) => openDatabaseQueryPanel(event.detail)}
                 sessionId={session.dbSessionId}
                 dbConfig={session.connection}
                 databaseName={session.databaseName}
@@ -1733,6 +1781,8 @@
               />
             {:else if session.type === 'database' && session.panelType === 'database-query'}
               <DatabaseTablePanel
+                panelId={session.sessionId}
+                on:database:new-query={(event) => openDatabaseQueryPanel(event.detail)}
                 sessionId={session.dbSessionId}
                 dbConfig={session.connection}
                 databaseName={session.databaseName}
@@ -1747,9 +1797,15 @@
                 schemaName={session.schemaName}
                 tableName={session.tableName}
                 mode={session.designerMode}
+                on:created={(event) => onTableCreated(session.sessionId, event.detail)}
               />
             {:else if session.type === 'database' && session.panelType === 'native-database'}
               <NativeDatabasePanel sessionId={session.sessionId} dbConfig={session.connection} />
+            {:else if session.type === 'tunnel'}
+              <TunnelWorkspace
+                asset={session.connection}
+                active={$activeSessionIdStore === session.sessionId && sessionMatchesMode(session, mode)}
+              />
             {:else if session.type === 'docker'}
               <DockerWorkspace
                 sessionId={session.sessionId}

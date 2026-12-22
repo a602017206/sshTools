@@ -105,6 +105,11 @@ func (s *JdbcGatewayService) ExecuteQuery(ctx context.Context, sessionID string,
 		for _, value := range row.GetValues() {
 			values = append(values, value)
 		}
+		for _, index := range row.GetNullIndices() {
+			if uint64(index) < uint64(len(values)) {
+				values[index] = nil
+			}
+		}
 		rows = append(rows, values)
 	}
 	return &QueryResult{

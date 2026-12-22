@@ -149,6 +149,20 @@ class MetadataServiceImplTest {
         assertEquals(32, columns.get("NAME").getColumnSize());
         assertEquals("显示名称", columns.get("NAME").getDescription());
 
+        RecordingObserver<QueryResult> neighbor = new RecordingObserver<>();
+        service.executeQuery(ExecuteQueryRequest.newBuilder().setToken("secret").setSessionId("h2-meta")
+                .setSql("create table userXnames (other int)").build(), neighbor);
+        assertNotNull(neighbor.value);
+        RecordingObserver<ListColumnsResponse> exact = new RecordingObserver<>();
+        service.listColumns(ListColumnsRequest.newBuilder().setToken("secret").setSessionId("h2-meta")
+                .setSchema("PUBLIC").setTable("USER_NAMES").build(), exact);
+        assertEquals(List.of("NAME"), exact.value.getColumnsList().stream().map(Column::getName).toList());
+
+        RecordingObserver<QueryResult> binary = new RecordingObserver<>();
+        service.executeQuery(ExecuteQueryRequest.newBuilder().setToken("secret").setSessionId("h2-meta")
+                .setSql("select X'00ff', cast('中文' as clob), cast(X'ff' as blob)").build(), binary);
+        assertEquals(List.of("0x00ff", "中文", "0xff"), binary.value.getRows(0).getValuesList());
+
         RecordingObserver<CloseSessionResponse> closeObserver = new RecordingObserver<>();
         service.closeSession(CloseSessionRequest.newBuilder()
                 .setToken("secret")

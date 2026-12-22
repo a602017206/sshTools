@@ -23,6 +23,8 @@ dependencies {
     implementation 'io.grpc:grpc-protobuf:1.68.1'
     implementation 'io.grpc:grpc-stub:1.68.1'
     implementation 'com.google.protobuf:protobuf-java:4.28.3'
+    // ClickHouse 和 SQLite 驱动运行时使用 SLF4J，禁止将驱动日志写到 Agent 标准输出。
+    runtimeOnly 'org.slf4j:slf4j-nop:2.0.17'
     compileOnly 'org.apache.tomcat:annotations-api:6.0.53'
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.11.3'

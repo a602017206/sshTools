@@ -23,6 +23,7 @@ function tabGroupKey(session) {
   if (session?.type === 'docker') return `docker:${session?.connection?.id || session?.sessionId || ''}`;
   if (session?.type === 'docker-exec') return `docker-exec:${session?.containerId || session?.sessionId || ''}`;
   if (session?.type === 'local') return `local:${session?.sessionId || ''}`;
+  if (session?.type === 'tunnel') return `tunnel:${session?.connection?.id || session?.sessionId || ''}`;
   return `ssh:${session?.connection?.id || session?.sessionId || ''}`;
 }
 
@@ -62,6 +63,10 @@ export function sessionTabSubtitle(session) {
   if (session?.type === 'docker') return session?.connected ? 'Docker' : 'Docker · 未连接';
   if (session?.type === 'docker-exec') return dockerShortId(session?.containerId) || 'Docker Exec';
   if (session?.type === 'local') return '本地终端';
+  if (session?.type === 'tunnel') {
+    const rules = session?.connection?.tunnel_rules?.length || 0;
+    return `隧道 · ${rules} 条规则`;
+  }
   const conn = session?.connection || {};
   const identity = conn.host
     ? `${conn.username ? `${conn.username}@` : ''}${conn.host}${conn.port ? `:${conn.port}` : ''}`
@@ -86,7 +91,7 @@ export function isBatchableSession(session) {
 export function viewportIsConsole(session) {
   if (!session) return true;
   if (session.type === 'docker-exec') return true;
-  return session.type !== 'database' && session.type !== 'docker';
+  return session.type !== 'database' && session.type !== 'docker' && session.type !== 'tunnel';
 }
 
 export function listBatchTargets(sessions) {

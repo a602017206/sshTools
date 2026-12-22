@@ -18,6 +18,7 @@
   import { CancelTransfer } from '../wailsjs/go/main/App.js';
   import { WindowToggleMaximise } from '../wailsjs/runtime/runtime.js';
   import { applyAppearanceSettings, getDefaultAppSettings, resolveTheme } from './settings/appearance.js';
+  import { isFileDatabase } from './lib/jdbcProducts.js';
   import { connectionAllowsEmptyPassword, isNativeDatabaseType } from './lib/nativeDatabaseTypes.js';
   import { domainLabel, resolveAssetDomain } from './lib/assetDomain.js';
   import { buildJDBCConnectionOptions } from './lib/jdbcConnectionOptions.js';
@@ -315,7 +316,7 @@
 
   function selectMode(mode) {
     activeMode = resolveMode(mode);
-    if (activeMode === 'database' || activeMode === 'docker') {
+    if (activeMode === 'database' || activeMode === 'docker' || activeMode === 'tunnel') {
       isRightPanelCollapsed = true;
       return;
     }
@@ -487,6 +488,18 @@
       return;
     }
 
+    // 隧道资产同样不走 ConnectSSH：只打开独立的隧道管理标签页
+    if (asset.type === 'tunnel') {
+      isRightPanelCollapsed = true;
+      if (terminalPanelRef && typeof terminalPanelRef.openTunnelSession === 'function') {
+        terminalPanelRef.openTunnelSession({ asset, sessionId: `tunnel-${asset.id}` });
+      } else {
+        console.error('TerminalPanel tunnel session API not available');
+        alert('隧道面板未初始化');
+      }
+      return;
+    }
+
     activeMode = 'ssh';
     isRightPanelCollapsed = false;
     sshToolTab = 'files';
@@ -538,7 +551,7 @@
       const sessionId = asset.dbSessionId || `db-${asset.id}`;
       const host = asset.host;
       const port = asset.port;
-      const user = asset.username;
+      const user = asset.username || asset.user || '';
       const dbType = asset.metadata?.db_type || asset.dbType || 'mysql';
       const database = asset.metadata?.database || '';
 	  const driverProfileID = asset.metadata?.driver_profile_id || '';
@@ -554,7 +567,7 @@
       const passwordPrompt = `请输入${credentialDomain}密码：`;
       const allowEmptyPassword = connectionAllowsEmptyPassword(asset);
       try {
-        const hasSaved = typeof HasPassword === 'function' && await HasPassword(asset.id);
+        const hasSaved = !isFileDatabase(dbType) && asset.auth_type !== 'none' && typeof HasPassword === 'function' && await HasPassword(asset.id);
         if (hasSaved) {
           password = await GetPassword(asset.id);
         } else if (allowEmptyPassword) {
@@ -608,7 +621,7 @@
         await ConnectNativeDatabase(sessionId, host, port, user, password, dbType, database);
       } else {
         if (typeof TestDatabaseConnectionWithOptions === 'function') {
-          await TestDatabaseConnectionWithOptions(host, port, user, password, dbType, jdbcOptions.database, jdbcOptions.properties);
+          await TestDatabaseConnectionWithOptions(host, port, user, password, dbType, jdbcOptions.database, { ...jdbcOptions.properties, driverProfileID });
         } else if (typeof TestDatabaseConnection === 'function') {
           await TestDatabaseConnection(host, port, user, password, dbType, jdbcOptions.database);
         }
@@ -741,6 +754,7 @@
         key_path: connectionData.key_path,
         tags: connectionData.tags || [],
         metadata: connectionData.metadata || {},
+        tunnel_rules: connectionData.tunnel_rules || [],
         dbType: connectionData.metadata?.db_type,
         dbConnected: false,
         dbSessionId: null
@@ -802,6 +816,7 @@
               key_path: connectionData.key_path,
               tags: connectionData.tags || [],
               metadata: connectionData.metadata || {},
+              tunnel_rules: connectionData.tunnel_rules || [],
               dbType: connectionData.metadata?.db_type,
               dbConnected: false,
               dbSessionId: null
@@ -840,6 +855,7 @@
         key_path: conn.key_path,
         tags: conn.tags || [],
         metadata: conn.metadata || {},
+        tunnel_rules: conn.tunnel_rules || [],
         dbType: conn.metadata?.db_type,
         dbConnected: false,
         dbSessionId: null
@@ -1118,7 +1134,7 @@
     {/if}
 
     <div class="flex-1 min-w-0 min-h-0 flex flex-col ops-main-stage relative" style="padding: 10px 8px;">
-      <TerminalPanel bind:this={terminalPanelRef} activeMode={activeMode === 'database' || activeMode === 'docker' ? activeMode : 'ssh'} />
+      <TerminalPanel bind:this={terminalPanelRef} activeMode={['database', 'docker', 'tunnel'].includes(activeMode) ? activeMode : 'ssh'} />
       {#if activeMode === 'overview'}
         <div class="absolute inset-0 z-20 ops-wall-overlay">
           <OpsDashboard onConnect={handleConnect} onCreateConnection={openAddConnection} />

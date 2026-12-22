@@ -1,5 +1,10 @@
 <script>
   import { createEventDispatcher, onDestroy } from 'svelte';
+  import TableTransferActions from './TableTransferActions.svelte';
+  import DatabaseTypeIcon from './icons/DatabaseTypeIcon.svelte';
+  import { databaseTypeLabel } from '../lib/databaseTypeIcon.js';
+  import { isFileDatabase, isAnalyticalDatabase, initialDatabaseName, initialSchemaName, sqlDialect } from '../lib/jdbcProducts.js';
+  import { buildQualifiedTableName, buildTableBrowseSQL } from '../lib/tableQueryBuilder.js';
   import { databaseNavigationStore } from '../stores.js';
   import { databaseSidebarCategories, defaultDatabaseObjectCategory } from '../lib/databaseObjectTree.js';
   import { tableOpenEvents } from '../lib/databaseObjectActions.js';
@@ -41,21 +46,30 @@
   let actionMessage = '';
   const dispatch = createEventDispatcher();
 
-  $: selected = $databaseNavigationStore[sessionId] || { databaseName: dbConfig?.metadata?.database || '', schemaName: '' };
+  $: navigation = $databaseNavigationStore[sessionId];
+  $: selected = {
+    databaseName: navigation?.databaseName || initialDatabaseName(databaseType, dbConfig?.metadata?.database),
+    schemaName: navigation?.schemaName || initialSchemaName(databaseType)
+  };
   $: databaseType = dbConfig?.metadata?.db_type || dbConfig?.dbType || '';
   $: categories = databaseSidebarCategories(databaseType);
-  $: selectionKey = `${sessionId || ''}:${selected.databaseName}:${selected.schemaName}`;
+  $: selectionKey = JSON.stringify([sessionId, selected.databaseName, selected.schemaName]);
   $: activeCategory = categories.find(category => category.id === activeCategoryId) || categories[0];
   $: activeObjects = objects[activeCategoryId] || [];
   $: filteredObjects = activeObjects.filter(name => name.toLowerCase().includes(searchText.trim().toLowerCase()));
   $: if (sessionId && selected.databaseName && selectionKey !== selectionSeen) {
     selectionSeen = selectionKey;
+    closeContextMenu();
+    pendingDropTable = '';
+    pendingCopy = null;
+    copyDialogOpen = false;
     activeCategoryId = defaultDatabaseObjectCategory();
     searchText = '';
     objects = {};
     errors = {};
     selectedTable = '';
     selectedTableSchema = null;
+    selectedTableStructureRequest = '';
     selectedTableStructureError = '';
     selectedTableDDL = '';
     selectedTableDDLError = '';
@@ -69,32 +83,48 @@
 
     const category = categories.find(item => item.id === categoryID);
     if (!category) return;
+    const requestKey = selectionKey;
     loadingCategory = categoryID;
     errors = { ...errors, [categoryID]: '' };
     try {
       const names = category.types
         ? await window.wailsBindings.ListDatabaseObjects(sessionId, selected.databaseName, selected.schemaName, category.types)
         : await window.wailsBindings.ListDatabaseRoutines(sessionId, selected.databaseName, selected.schemaName, category.functions);
+      if (selectionKey !== requestKey) return;
       objects = { ...objects, [categoryID]: names || [] };
     } catch (error) {
+      if (selectionKey !== requestKey) return;
       objects = { ...objects, [categoryID]: [] };
       errors = { ...errors, [categoryID]: error?.message || String(error || `加载${category.label}失败`) };
     } finally {
-      if (loadingCategory === categoryID) loadingCategory = '';
+      if (requestKey === selectionKey && loadingCategory === categoryID) loadingCategory = '';
     }
   }
 
   function selectCategory(categoryID) {
     activeCategoryId = categoryID;
+    selectedTable = '';
+    selectedTableStructureRequest = '';
+    selectedTableDDLRequest = '';
     searchText = '';
     loadCategory(categoryID);
+  }
+
+  function handleStructureChange(event) {
+    const detail = event.detail;
+    if (sessionId === detail.sessionId && selected.databaseName === detail.databaseName && selected.schemaName === detail.schemaName) {
+      selectedTableStructureRequest = '';
+      selectedTableDDLRequest = '';
+      refresh();
+    }
   }
 
   function refresh() {
     loadCategory(activeCategoryId, true);
   }
 
-  $: mutationSupported = ['mysql', 'postgresql', 'kingbase'].includes(String(databaseType).toLowerCase());
+  $: mutationSupported = !isAnalyticalDatabase(databaseType) && ['mysql', 'postgresql', 'kingbase'].includes(sqlDialect(databaseType));
+  $: canDesign = mutationSupported || ['opengauss', 'oracle', 'sqlite', 'duckdb'].includes(databaseType);
   $: if (sessionId) {
     copilotStore.setWorkspaceFocus(sessionId, {
       database: selected.databaseName || '',
@@ -104,9 +134,10 @@
       objectParent: ''
     });
   }
-  $: selectedTableStructureKey = `${sessionId || ''}:${selected.databaseName || ''}:${selected.schemaName || ''}:${selectedTable || ''}`;
+  $: selectedTableStructureKey = JSON.stringify([selectionKey, selectedTable]);
   $: if (!selectedTable) {
     selectedTableSchema = null;
+    selectedTableStructureRequest = '';
     selectedTableStructureError = '';
     selectedTableDDL = '';
     selectedTableDDLError = '';
@@ -115,7 +146,7 @@
     loadSelectedTableStructure(selectedTableStructureKey);
   }
 
-  $: selectedTableDDLKey = `${sessionId || ''}:${selected.databaseName || ''}:${selected.schemaName || ''}:${selectedTable || ''}`;
+  $: selectedTableDDLKey = selectedTableStructureKey;
   $: if (detailsMode === 'ddl' && selectedTable && selectedTableDDLKey !== selectedTableDDLRequest) {
     selectedTableDDLRequest = selectedTableDDLKey;
     loadSelectedTableDDL(selectedTableDDLKey);
@@ -138,7 +169,14 @@
     if (selectedTable) dispatch(tableOpenEvents.click, tableDetail(selectedTable));
   }
 
+  function viewQuery(tableName) {
+    const fromSQL = buildQualifiedTableName({ databaseType, ...tableDetail(tableName) });
+    openQuery(buildTableBrowseSQL({ databaseType, fromSQL }));
+  }
+
   function createTable() {
+    if (!canDesign) return;
+    closeContextMenu();
     dispatch('open-table-designer', {
       sessionId,
       databaseName: selected.databaseName,
@@ -149,6 +187,7 @@
   }
 
   function openTableData(tableName) {
+    closeContextMenu();
     dispatch(tableOpenEvents.doubleClick, tableDetail(tableName));
   }
 
@@ -242,7 +281,8 @@
   async function dropTable() {
     const tableName = pendingDropTable;
     pendingDropTable = '';
-    const sql = buildDropTableSQL({ databaseType, databaseName: selected.databaseName, schemaName: selected.schemaName, tableName });
+    if (!mutationSupported) return;
+    const sql = buildDropTableSQL({ databaseType: sqlDialect(databaseType), databaseName: selected.databaseName, schemaName: selected.schemaName, tableName });
     if (!sql || !window.wailsBindings?.ExecuteDatabaseQuery) return;
     actionMessage = '';
     try {
@@ -265,9 +305,9 @@
     const copy = pendingCopy;
     copyDialogOpen = false;
     pendingCopy = null;
-    if (!copy) return;
+    if (!copy || !mutationSupported) return;
     const statements = buildCopyTableStatements({
-      databaseType,
+      databaseType: sqlDialect(databaseType),
       databaseName: selected.databaseName,
       schemaName: selected.schemaName,
       sourceTable: copy.tableName,
@@ -287,10 +327,12 @@
   }
 </script>
 
+<svelte:window on:database:structure-changed={handleStructureChange} />
+
 <div class="object-browser" on:click={closeContextMenu}>
   <header class="object-browser__header">
     <div class="object-browser__location">
-      <span class="object-browser__eyebrow">对象</span>
+      <span class="object-browser__eyebrow">{databaseTypeLabel(databaseType)} · 对象</span>
       <strong>{selected.databaseName || '请选择数据库'}</strong>
       {#if selected.schemaName}<span class="object-browser__schema">/ {selected.schemaName}</span>{/if}
     </div>
@@ -311,12 +353,20 @@
   <div class="object-browser__body">
     <main class="object-browser__main">
       <div class="object-browser__toolbar">
-        <button type="button" class="object-browser__icon-button" title="新增查询" on:click={() => openQuery()}>＋</button>
-        <button type="button" class="object-browser__icon-button" title="设计表" on:click={openTableDesign} disabled={!selectedTable}>▤</button>
-        <button type="button" class="object-browser__icon-button" title="新建表" on:click={createTable} disabled={!selected.databaseName}>▦</button>
-        <button type="button" class="object-browser__icon-button" title="刷新" on:click={refresh} disabled={loadingCategory === activeCategoryId}>↻</button>
+        <button type="button" class="object-browser__icon-button" title="新增查询" on:click={() => openQuery()}>新建查询</button>
+        {#if canDesign}
+          <button type="button" class="object-browser__icon-button" title="设计表" on:click={openTableDesign} disabled={!selectedTable}>设计表</button>
+        {:else}
+          <button type="button" class="object-browser__icon-button" title="查看表结构" on:click={openTableDesign} disabled={!selectedTable}>表结构</button>
+        {/if}
+        <button type="button" class="object-browser__icon-button" title="新建表" on:click={createTable} disabled={!selected.databaseName || !canDesign}>新建表</button>
+        <button type="button" class="object-browser__icon-button" title="刷新" on:click={refresh} disabled={loadingCategory === activeCategoryId}>刷新</button>
         <span class="object-browser__toolbar-divider"></span>
-        <span class="object-browser__toolbar-title">{activeCategory?.label}</span>
+        {#if activeCategoryId === 'tables'}
+          <TableTransferActions {sessionId} {dbConfig} databaseName={selected.databaseName} schemaName={selected.schemaName} tableName={selectedTable} />
+        {:else}
+          <span class="object-browser__toolbar-title">{activeCategory?.label}</span>
+        {/if}
         <label class="object-browser__search">
           <span aria-hidden="true">⌕</span>
           <input bind:value={searchText} placeholder={`搜索${activeCategory?.label || '对象'}`} aria-label={`搜索${activeCategory?.label || '对象'}`} />
@@ -329,7 +379,7 @@
           aria-label={detailsVisible ? '隐藏查看栏' : '显示查看栏'}
           aria-pressed={detailsVisible}
           on:click={() => detailsVisible = !detailsVisible}
-        >▥</button>
+        ><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="1.5"/><path d="M10 2v12"/></svg></button>
       </div>
 
       <div class="object-browser__table" role="table" aria-label={`${activeCategory?.label || '对象'}列表`}>
@@ -359,6 +409,11 @@
                 <span role="cell"><span class="object-browser__item-icon" aria-hidden="true">▦</span>{name}</span>
                 <span role="cell">表</span>
               </button>
+            {:else if activeCategoryId === 'views'}
+              <button type="button" class="object-browser__row object-browser__row--button" role="row" on:dblclick={() => viewQuery(name)} on:keydown={event => event.key === 'Enter' && viewQuery(name)} title="双击生成查询">
+                <span role="cell"><span class="object-browser__item-icon" aria-hidden="true">◉</span>{name}</span>
+                <span role="cell">视图</span>
+              </button>
             {:else}
               <div class="object-browser__row" role="row">
                 <span role="cell"><span class="object-browser__item-icon" aria-hidden="true">{activeCategory.icon}</span>{name}</span>
@@ -375,17 +430,21 @@
       <div class="object-browser__details-resizer" role="separator" aria-orientation="vertical" aria-label="调整查看栏宽度" on:pointerdown={startDetailsResize}></div>
       <aside class="object-browser__details" style={`width: ${detailsWidth}px;`}>
         <div class="object-browser__details-tabs" aria-label="查看内容">
-          <button type="button" class:object-browser__details-tab--active={detailsMode === 'info'} class="object-browser__details-tab" title="对象信息" aria-label="对象信息" aria-pressed={detailsMode === 'info'} on:click={() => selectDetailsMode('info')}>i</button>
+          <button type="button" class:object-browser__details-tab--active={detailsMode === 'info'} class="object-browser__details-tab" title="对象信息" aria-label="对象信息" aria-pressed={detailsMode === 'info'} on:click={() => selectDetailsMode('info')}>信息</button>
           <button type="button" class:object-browser__details-tab--active={detailsMode === 'ddl'} class="object-browser__details-tab object-browser__details-tab--ddl" title="DDL" aria-label="DDL" aria-pressed={detailsMode === 'ddl'} on:click={() => selectDetailsMode('ddl')}>DDL</button>
         </div>
         {#if detailsMode === 'info'}
-          <div class="object-browser__database-mark" aria-hidden="true">▰</div>
+          <DatabaseTypeIcon {databaseType} size={32} />
           <h2>{selected.databaseName || '未选择数据库'}</h2>
           <p>数据库</p>
           <dl>
-            <div><dt>类型</dt><dd>{String(databaseType || 'JDBC').toUpperCase()}</dd></div>
-            <div><dt>主机</dt><dd>{dbConfig?.host || dbConfig?.metadata?.host || '当前连接'}</dd></div>
-            {#if dbConfig?.port}<div><dt>端口</dt><dd>{dbConfig.port}</dd></div>{/if}
+            <div><dt>类型</dt><dd>{databaseTypeLabel(databaseType)}</dd></div>
+            {#if isFileDatabase(databaseType)}
+              <div><dt>文件</dt><dd>{dbConfig?.metadata?.database}</dd></div>
+            {:else}
+              <div><dt>主机</dt><dd>{dbConfig?.host || dbConfig?.metadata?.host || '当前连接'}</dd></div>
+              {#if dbConfig?.port}<div><dt>端口</dt><dd>{dbConfig.port}</dd></div>{/if}
+            {/if}
             {#if selected.schemaName}<div><dt>Schema</dt><dd>{selected.schemaName}</dd></div>{/if}
           </dl>
           {#if selectedTable}
@@ -400,7 +459,7 @@
                   {#each selectedTableSchema.columns as column}
                     <div class="object-browser__column-row">
                       <strong title={column.name}>{column.name}</strong>
-                      <span>{formatColumnType(column)}{formatColumnLength(column) !== '-' ? ` · ${formatColumnLength(column)}` : ''}</span>
+                      <span title={formatColumnLength(column) === '-' ? '' : '驱动报告长度 ' + formatColumnLength(column)}>{formatColumnType(column)}</span>
                       {#if column.is_primary_key || column.primary_key || column.isPrimaryKey}<em>主键</em>{:else if !column.nullable}<em>非空</em>{/if}
                     </div>
                   {/each}
@@ -430,9 +489,9 @@
 
   {#if contextMenu}
     <div class="object-browser__context-menu" style={`left: ${contextMenu.x}px; top: ${contextMenu.y}px;`} use:portalToBody on:click|stopPropagation>
-      <button type="button" on:click={() => { closeContextMenu(); openTableData(contextMenu.tableName); }}>打开表</button>
-      <button type="button" on:click={() => designTable(contextMenu.tableName)}>设计表</button>
-      <button type="button" on:click={createTable}>新建表</button>
+      <button type="button" on:click={() => openTableData(contextMenu.tableName)}>打开表</button>
+      <button type="button" on:click={() => designTable(contextMenu.tableName)}>{canDesign ? '设计表' : '查看表结构'}</button>
+      <button type="button" disabled={!canDesign} on:click={createTable}>新建表</button>
       <div class="object-browser__context-divider"></div>
       <button type="button" on:click={() => requestCopyTable(contextMenu.tableName, true)} disabled={!mutationSupported}>复制表（结构和数据）</button>
       <button type="button" on:click={() => requestCopyTable(contextMenu.tableName, false)} disabled={!mutationSupported}>复制表（仅结构）</button>
@@ -463,29 +522,32 @@
 </div>
 
 <style>
-  .object-browser { height: 100%; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); }
-  .object-browser__header { display: flex; align-items: end; gap: 24px; min-height: 88px; padding: 16px 24px 0; border-bottom: 1px solid var(--border-primary); }
-  .object-browser__location { min-width: 160px; padding-bottom: 15px; display: flex; flex-direction: column; gap: 3px; }
-  .object-browser__location strong { font-size: 16px; font-weight: 650; }
+  .object-browser { container: db-objects / inline-size; height: 100%; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); }
+  .object-browser__header { display: flex; align-items: end; gap: 24px; min-height: 60px; padding: 0 18px; background: var(--bg-secondary); border-bottom: 1px solid var(--border-primary); }
+  .object-browser__location { min-width: 160px; max-width: 40%; padding-block: 8px; display: flex; flex-direction: column; gap: 3px; }
+  .object-browser__location strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; font-weight: 650; }
   .object-browser__eyebrow { font-size: 12px; color: var(--text-secondary); }
   .object-browser__schema { font-size: 12px; color: var(--text-secondary); }
-  .object-browser__tabs { display: flex; gap: 2px; align-self: stretch; }
-  .object-browser__tab { min-width: 72px; height: 56px; border: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+  .object-browser__tabs { display: flex; gap: 2px; align-self: stretch; overflow-x: auto; align-items: stretch; }
+  .object-browser__tab { min-width: 72px; border: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--text-secondary); font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
   .object-browser__tab:hover { color: var(--text-primary); background: var(--bg-secondary); }
-  .object-browser__tab--active { color: #1687d4; border-bottom-color: #1687d4; font-weight: 600; }
+  .object-browser__tab--active { color: var(--accent-hover); border-bottom-color: var(--accent-hover); font-weight: 600; }
   .object-browser__body { min-height: 0; flex: 1; display: flex; overflow: hidden; }
   .object-browser__main { min-width: 0; min-height: 0; flex: 1 1 0; display: flex; flex-direction: column; }
-  .object-browser__toolbar { min-height: 54px; padding: 0 18px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--border-primary); }
-  .object-browser__icon-button { width: 28px; height: 28px; border: 0; background: transparent; color: var(--text-secondary); font-size: 21px; line-height: 1; cursor: pointer; }
-  .object-browser__icon-button:hover:not(:disabled) { color: #1687d4; background: var(--bg-secondary); }
-  .object-browser__icon-button:disabled { opacity: .45; cursor: wait; }
-  .object-browser__icon-button--active { color: #1687d4; background: color-mix(in srgb, #1687d4 10%, transparent); }
-  .object-browser__details-toggle { margin-left: 2px; font-size: 18px; }
+  .object-browser__toolbar { min-height: 48px; padding: 8px 16px; display: flex; align-items: center; gap: 6px; background: var(--bg-secondary); border-bottom: 1px solid var(--border-primary); }
+  .object-browser__icon-button { white-space: nowrap; padding: 0 8px; height: 28px; border: 1px solid var(--border-primary); border-radius: 5px; background: var(--bg-primary); color: var(--text-primary); font-size: 12px; line-height: 1; cursor: pointer; }
+  .object-browser__icon-button:hover:not(:disabled) { color: var(--accent-hover); background: var(--bg-secondary); }
+  .object-browser__icon-button:disabled { opacity: .5; cursor: not-allowed; }
+  .object-browser__toolbar { flex: none; flex-wrap: wrap; }
+  .object-browser__toolbar > button:first-child { background: var(--accent-hover); color: var(--bg-primary); }
+  .object-browser__search { border-radius: 5px; }
+  .object-browser__icon-button--active { color: var(--accent-hover); background: color-mix(in srgb, var(--accent-hover) 10%, transparent); }
+  .object-browser__details-toggle { margin-left: 2px; display: grid; place-items: center; }
   .object-browser__toolbar-divider { width: 1px; height: 20px; background: var(--border-primary); }
   .object-browser__toolbar-title { font-size: 14px; font-weight: 600; }
-  .object-browser__search { margin-left: auto; width: min(300px, 46%); height: 32px; padding: 0 9px; display: flex; align-items: center; gap: 7px; border: 1px solid var(--border-primary); color: var(--text-secondary); }
-  .object-browser__search:focus-within { border-color: #1687d4; }
-  .object-browser__search input { width: 100%; border: 0; outline: 0; background: transparent; color: inherit; font-size: 13px; }
+  .object-browser__search { margin-left: auto; flex: 1 1 128px; max-width: 300px; height: 28px; padding: 0 9px; display: flex; align-items: center; gap: 7px; border: 1px solid var(--border-primary); color: var(--text-secondary); }
+  .object-browser__search:focus-within { border-color: var(--accent-hover); }
+  .object-browser__search input { min-width: 0; width: 100%; border: 0; outline: 0; background: transparent; color: inherit; font-size: 13px; }
   .object-browser__table { min-height: 0; overflow-y: auto; overflow-x: auto; flex: 1; scrollbar-gutter: stable; }
   .object-browser__table::-webkit-scrollbar { width: 12px; height: 12px; }
   .object-browser__table::-webkit-scrollbar-track { background: var(--bg-secondary); border-left: 1px solid var(--border-primary); }
@@ -496,9 +558,9 @@
   .object-browser__table-head span, .object-browser__row span { padding: 0 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .object-browser__row { border-bottom: 1px solid var(--border-primary); font-size: 14px; user-select: none; -webkit-user-select: none; }
   .object-browser__row--button { width: 100%; border-left: 0; border-right: 0; border-top: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
-  .object-browser__row:hover { background: color-mix(in srgb, #1687d4 7%, transparent); }
-  .object-browser__row--selected { background: color-mix(in srgb, #1687d4 12%, transparent); }
-  .object-browser__item-icon { display: inline-block; width: 25px; padding: 0 !important; color: #1687d4; }
+  .object-browser__row:hover { background: color-mix(in srgb, var(--accent-hover) 7%, transparent); }
+  .object-browser__row--selected { background: color-mix(in srgb, var(--accent-hover) 12%, transparent); }
+  .object-browser__item-icon { display: inline-block; width: 25px; padding: 0 !important; color: var(--accent-hover); }
   .object-browser__empty, .object-browser__error { padding: 28px 18px; font-size: 13px; color: var(--text-secondary); }
   .object-browser__error { color: #dc2626; }
   .object-browser__error--reconnect { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -518,19 +580,19 @@
     -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 6px)) saturate(var(--glass-saturate));
   }
   .object-browser__context-menu button { display: block; width: 100%; min-height: 30px; padding: 0 9px; border: 0; border-radius: 3px; background: transparent; color: var(--text-primary); cursor: pointer; font: inherit; text-align: left; }
-  .object-browser__context-menu button:hover:not(:disabled) { background: color-mix(in srgb, #1687d4 14%, transparent); }
+  .object-browser__context-menu button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-hover) 14%, transparent); }
   .object-browser__context-menu button:disabled { color: var(--text-secondary); cursor: not-allowed; }
   .object-browser__context-danger { color: #b42318 !important; }
   .object-browser__context-divider { height: 1px; margin: 5px 4px; background: var(--border-primary); }
   .object-browser__details-resizer { width: 6px; flex: 0 0 6px; cursor: col-resize; border-left: 1px solid var(--border-primary); background: transparent; touch-action: none; }
-  .object-browser__details-resizer:hover { background: color-mix(in srgb, #1687d4 28%, transparent); }
+  .object-browser__details-resizer:hover { background: color-mix(in srgb, var(--accent-hover) 28%, transparent); }
   .object-browser__details { box-sizing: border-box; flex: 0 0 auto; padding: 0 22px 28px; background: var(--bg-secondary); overflow: auto; }
   .object-browser__details-tabs { position: sticky; top: 0; z-index: 2; height: 48px; margin: 0 -22px 24px; padding: 0 15px; display: flex; align-items: center; justify-content: flex-end; gap: 5px; border-bottom: 1px solid var(--border-primary); background: var(--bg-secondary); }
-  .object-browser__details-tab { width: 29px; height: 29px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-secondary); font-size: 16px; font-weight: 650; cursor: pointer; }
-  .object-browser__details-tab:hover { color: #1687d4; background: color-mix(in srgb, #1687d4 8%, transparent); }
-  .object-browser__details-tab--active { color: #1687d4; border-color: #1687d4; background: color-mix(in srgb, #1687d4 10%, transparent); }
+  .object-browser__details-tab { min-width: 44px; height: 29px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 650; cursor: pointer; }
+  .object-browser__details-tab:hover { color: var(--accent-hover); background: color-mix(in srgb, var(--accent-hover) 8%, transparent); }
+  .object-browser__details-tab--active { color: var(--accent-hover); border-color: var(--accent-hover); background: color-mix(in srgb, var(--accent-hover) 10%, transparent); }
   .object-browser__details-tab--ddl { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; }
-  .object-browser__database-mark { color: #0a9d5b; font-size: 52px; line-height: 1; }
+  .object-browser__details dd { overflow-wrap: anywhere; }
   .object-browser__details h2 { margin: 16px 0 4px; font-size: 18px; overflow-wrap: anywhere; }
   .object-browser__details > p { margin: 0 0 24px; color: var(--text-secondary); font-size: 13px; }
   .object-browser__details dl { margin: 0; display: grid; gap: 17px; }
@@ -555,5 +617,5 @@
   .object-browser__ddl pre { margin: 0; padding: 12px; overflow: auto; border: 1px solid var(--border-primary); background: var(--bg-primary); color: var(--text-primary); font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
   .object-browser__ddl-empty, .object-browser__ddl-error { margin: 0; color: var(--text-secondary); font-size: 13px; }
   .object-browser__ddl-error { color: #b42318; }
-  @media (max-width: 900px) { .object-browser__details-resizer, .object-browser__details { display: none; } .object-browser__header { gap: 8px; padding-left: 16px; } .object-browser__location { display: none; } .object-browser__tab { min-width: 58px; } }
+  @container db-objects (max-width: 780px) { .object-browser__details-resizer, .object-browser__details, .object-browser__details-toggle { display: none; } .object-browser__header { gap: 8px; padding-left: 16px; } .object-browser__location { display: none; } .object-browser__tab { min-width: 58px; } }
 </style>

@@ -1,5 +1,6 @@
 package com.sshtools.jdbcagent;
 
+import com.sshtools.jdbcagent.proto.ApplyTableChangesRequest;
 import com.sshtools.jdbcagent.proto.ExecuteQueryRequest;
 import com.sshtools.jdbcagent.proto.OpenSessionRequest;
 import com.sshtools.jdbcagent.proto.OpenSessionResponse;
@@ -13,6 +14,7 @@ import java.sql.Driver;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
+import java.util.HexFormat;
 import java.util.Properties;
 
 public class QueryServiceImpl extends HealthServiceImpl {
@@ -93,6 +95,19 @@ public class QueryServiceImpl extends HealthServiceImpl {
         }
     }
 
+    @Override
+    public void applyTableChanges(ApplyTableChangesRequest request, StreamObserver<QueryResult> observer) {
+        if (!isAuthorized(request.getToken(), observer)) return;
+        try {
+            int count = registry.withConnection(request.getSessionId(),
+                    connection -> TableWriter.apply(connection, request));
+            observer.onNext(QueryResult.newBuilder().setAffected(count).build());
+            observer.onCompleted();
+        } catch (Exception error) {
+            observer.onError(Status.ABORTED.withDescription(error.getMessage()).withCause(error).asRuntimeException());
+        }
+    }
+
     private static void appendRows(ResultSet resultSet, QueryResult.Builder result) throws Exception {
         ResultSetMetaData metaData = resultSet.getMetaData();
         int columnCount = metaData.getColumnCount();
@@ -104,7 +119,21 @@ public class QueryServiceImpl extends HealthServiceImpl {
             Row.Builder row = Row.newBuilder();
             for (int i = 1; i <= columnCount; i++) {
                 Object value = resultSet.getObject(i);
-                row.addValues(value == null ? "" : String.valueOf(value));
+                if (value == null) {
+                    row.addNullIndices(i - 1);
+                }
+                if (value instanceof byte[] bytes) {
+                    row.addValues("0x" + HexFormat.of().formatHex(bytes));
+                } else if (value instanceof java.sql.Blob || value instanceof java.sql.Clob) {
+                    // JDBC 大对象句柄的 toString 不是字段内容。
+                    if (value instanceof java.sql.Blob) {
+                        row.addValues("0x" + HexFormat.of().formatHex(resultSet.getBytes(i)));
+                    } else {
+                        row.addValues(resultSet.getString(i));
+                    }
+                } else {
+                    row.addValues(value == null ? "" : String.valueOf(value));
+                }
             }
             result.addRows(row);
         }

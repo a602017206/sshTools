@@ -11,14 +11,23 @@ import (
 
 func TestDriverCatalogReturnsDefaultPortsForInitialJDBCTypes(t *testing.T) {
 	cases := map[string]int{
-		"mysql":      3306,
-		"postgresql": 5432,
-		"sqlite":     0,
-		"oracle":     1521,
-		"sqlserver":  1433,
-		"dm":         5236,
-		"kingbase":   54321,
-		"opengauss":  5432,
+		"mysql":       3306,
+		"mariadb":     3306,
+		"duckdb":      0,
+		"clickhouse":  8123,
+		"tidb":        4000,
+		"oceanbase":   2881,
+		"cockroachdb": 26257,
+		"yugabytedb":  5433,
+		"doris":       9030,
+		"starrocks":   9030,
+		"postgresql":  5432,
+		"sqlite":      0,
+		"oracle":      1521,
+		"sqlserver":   1433,
+		"dm":          5236,
+		"kingbase":    54321,
+		"opengauss":   5432,
 	}
 	for dbType, want := range cases {
 		if got := config.GetDefaultPort(dbType); got != want {
@@ -36,11 +45,14 @@ func TestDriverCatalogBootstrapsBuiltinManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list builtin drivers failed: %v", err)
 	}
-	want := []string{"mysql", "postgresql", "sqlite", "oracle", "sqlserver", "dm", "kingbase", "opengauss"}
+	want := []string{"mysql", "postgresql", "sqlite", "oracle", "sqlserver", "dm", "kingbase", "opengauss", "mariadb", "duckdb", "clickhouse"}
 	if len(drivers) != len(want) {
 		t.Fatalf("builtin driver count: got %d want %d", len(drivers), len(want))
 	}
 	for i, driverID := range want {
+		if drivers[i].Category == "" {
+			t.Fatalf("missing category: %s", driverID)
+		}
 		if drivers[i].ID != driverID {
 			t.Fatalf("builtin driver %d: got %q want %q", i, drivers[i].ID, driverID)
 		}

@@ -27,7 +27,13 @@ type elasticsearchDevToolsQuery struct {
 	Body   json.RawMessage `json:"body"`
 }
 
-func (s *elasticsearchNativeSession) ExecuteQuery(ctx context.Context, _, name, query string) (NativeQueryResult, error) {
+func (s *elasticsearchNativeSession) ExecuteQuery(ctx context.Context, parent, name, query string) (NativeQueryResult, error) {
+	switch parent {
+	case "shards", "allocation", "analyze":
+		return s.diagnosticQuery(ctx, parent, name, query)
+	case "index_template", "component_template", "template", "simulate_index_template":
+		return s.templateQuery(ctx, parent, name, query)
+	}
 	query = strings.TrimSpace(query)
 	if strings.HasPrefix(query, "{") {
 		var envelope elasticsearchDevToolsQuery
@@ -38,8 +44,11 @@ func (s *elasticsearchNativeSession) ExecuteQuery(ctx context.Context, _, name, 
 	return s.client.SearchIndex(ctx, name, query)
 }
 
-func (s *elasticsearchNativeSession) MutateResource(ctx context.Context, _, name, operation, payload string) (NativeMutationResult, error) {
-	switch strings.TrimSpace(operation) {
+func (s *elasticsearchNativeSession) MutateResource(ctx context.Context, parent, name, operation, payload string) (NativeMutationResult, error) {
+	operation = strings.TrimSpace(operation)
+	switch operation {
+	case "create_template", "update_template":
+		return s.putTemplate(ctx, parent, name, operation, payload)
 	case "index_document":
 		return s.client.IndexDocument(ctx, name, payload)
 	case "update_document":
@@ -108,8 +117,25 @@ func normalizeElasticsearchQuery(query string) ([]byte, error) {
 		query = `{"query":{"match_all":{}}}`
 	}
 	var body map[string]any
-	if err := json.Unmarshal([]byte(query), &body); err != nil {
+	if !json.Valid([]byte(query)) {
+		return nil, fmt.Errorf("Elasticsearch 查询必须是合法 JSON")
+	}
+	decoder := json.NewDecoder(strings.NewReader(query))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		return nil, fmt.Errorf("Elasticsearch 查询必须是合法 JSON: %w", err)
+	}
+	if body == nil {
+		return nil, fmt.Errorf("Elasticsearch 查询必须是 JSON 对象")
+	}
+	for _, key := range []string{"size", "from"} {
+		if v, exists := body[key]; exists {
+			n, ok := v.(json.Number)
+			val, err := n.Int64()
+			if !ok || err != nil || val < 0 {
+				return nil, fmt.Errorf("%s 必须为非负整数", key)
+			}
+		}
 	}
 	clampElasticsearchQuerySize(body, elasticsearchQuerySizeLimit)
 	clampElasticsearchQueryFrom(body, elasticsearchQueryFromLimit)
@@ -137,14 +163,24 @@ func validateElasticsearchDevTools(method, path string) error {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return fmt.Errorf("Dev Tools path 必须以 / 开头")
 	}
-	if strings.Contains(path, "://") || strings.Contains(path, "..") {
+	if strings.Contains(path, "://") || strings.Contains(path, "..") || strings.HasPrefix(path, "//") {
 		return fmt.Errorf("Dev Tools path 非法")
+	}
+	route, _, _ := strings.Cut(path, "?")
+	for _, kind := range []string{"index_template", "component_template", "template"} {
+		prefix := "/_" + kind
+		if route == prefix || strings.HasPrefix(route, prefix+"/") {
+			if method == http.MethodGet && strings.Count(route, "/") <= 2 {
+				return nil
+			}
+			return fmt.Errorf("请在模板管理中修改模板")
+		}
 	}
 	allowed := []string{
 		"/_search", "/_mapping", "/_stats", "/_doc", "/_update", "/_refresh",
 		"/_cluster/health", "/_cluster/stats", "/_nodes", "/_cat/",
 	}
-	lower := strings.ToLower(path)
+	lower := strings.ToLower(route)
 	for _, prefix := range allowed {
 		if strings.Contains(lower, prefix) || strings.HasPrefix(lower, prefix) {
 			return nil
@@ -182,7 +218,7 @@ func (c *elasticsearchGoClient) SearchIndex(ctx context.Context, index, query st
 	if err := elasticsearchResponseError(response); err != nil {
 		return NativeQueryResult{}, err
 	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	raw, err := readElasticsearchJSON(response.Body, 4<<20)
 	if err != nil {
 		return NativeQueryResult{}, fmt.Errorf("读取 Elasticsearch 查询结果失败: %w", err)
 	}
@@ -312,11 +348,13 @@ func (c *elasticsearchGoClient) IndexDocument(ctx context.Context, index, payloa
 	if len(parsed.Document) == 0 {
 		return NativeMutationResult{}, fmt.Errorf("document 不能为空")
 	}
+	method := http.MethodPost
 	path := "/" + url.PathEscape(index) + "/_doc"
 	if strings.TrimSpace(parsed.ID) != "" {
+		method = http.MethodPut
 		path += "/" + url.PathEscape(parsed.ID)
 	}
-	response, err := c.perform(ctx, http.MethodPut, path, bytes.NewReader(parsed.Document))
+	response, err := c.perform(ctx, method, path, bytes.NewReader(parsed.Document))
 	if err != nil {
 		return NativeMutationResult{}, err
 	}
@@ -388,4 +426,38 @@ func (c *elasticsearchGoClient) perform(ctx context.Context, method, path string
 		request.Header.Set("Content-Type", "application/json")
 	}
 	return c.client.Perform(request)
+}
+
+type esJSONTransport interface {
+	requestJSON(context.Context, string, string, string) ([]byte, error)
+}
+
+func (c *elasticsearchGoClient) requestJSON(ctx context.Context, method, path, body string) ([]byte, error) {
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	response, err := c.perform(ctx, method, path, reader)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if err := elasticsearchResponseError(response); err != nil {
+		return nil, err
+	}
+	return readElasticsearchJSON(response.Body, 4<<20)
+}
+
+func readElasticsearchJSON(reader io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("响应超过 %d MiB，请缩小查询范围", limit>>20)
+	}
+	if !json.Valid(raw) {
+		return nil, fmt.Errorf("Elasticsearch 未返回完整 JSON")
+	}
+	return raw, nil
 }

@@ -121,6 +121,32 @@ func (ds *DatabaseService) GetDriverName(dbType string) string {
 	}
 }
 
+func connectionDatabaseName(dbType, database string) string {
+	name := strings.TrimSpace(database)
+	switch dbType {
+	case "sqlite", "duckdb":
+		name = strings.TrimPrefix(name, "jdbc:"+dbType+":")
+		if dbType == "duckdb" && name == ":memory:" {
+			return ""
+		}
+		return name
+	}
+	if name != "" {
+		return name
+	}
+	switch dbType {
+	case "postgresql":
+		return "postgres"
+	case "cockroachdb":
+		return "defaultdb"
+	case "yugabytedb":
+		return "yugabyte"
+	case "clickhouse":
+		return "default"
+	}
+	return name
+}
+
 func (ds *DatabaseService) ConnectDatabase(sessionID, host string, port int, user, password, dbType, database string) error {
 	return ds.ConnectDatabaseWithProfile(sessionID, host, port, user, password, dbType, database, "")
 }
@@ -135,9 +161,12 @@ func (ds *DatabaseService) ConnectDatabaseWithProfileAndProperties(sessionID, ho
 	}
 
 	normalizedType := strings.ToLower(strings.TrimSpace(dbType))
-	databaseName := strings.TrimSpace(database)
-	if normalizedType == "postgresql" && databaseName == "" {
-		databaseName = "postgres"
+	databaseName := connectionDatabaseName(normalizedType, database)
+	if normalizedType == "sqlite" || normalizedType == "duckdb" {
+		host, port, user, password = "", 0, "", ""
+		if databaseName == "" && strings.TrimSpace(database) == "" {
+			return fmt.Errorf("请指定数据库文件或 :memory:")
+		}
 	}
 	cfg := config.DatabaseConfig{
 		Host:            host,
@@ -209,7 +238,7 @@ func (ds *DatabaseService) ConnectDatabaseWithProfileAndProperties(sessionID, ho
 }
 
 func jdbcTestConnectionProperties(dbType string) map[string]string {
-	if dbType != "mysql" {
+	if config.JDBCDriverID(dbType) != "mysql" && dbType != "mariadb" {
 		return nil
 	}
 	return map[string]string{
@@ -636,20 +665,26 @@ func (ds *DatabaseService) TestConnection(host string, port int, user, password,
 
 func (ds *DatabaseService) TestConnectionWithProperties(host string, port int, user, password, dbType, database string, properties map[string]string) error {
 	normalizedType := strings.ToLower(strings.TrimSpace(dbType))
-	databaseName := strings.TrimSpace(database)
-	if normalizedType == "postgresql" && databaseName == "" {
-		databaseName = "postgres"
+	databaseName := connectionDatabaseName(normalizedType, database)
+	if normalizedType == "sqlite" || normalizedType == "duckdb" {
+		host, port, user, password = "", 0, "", ""
+		if databaseName == "" && strings.TrimSpace(database) == "" {
+			return fmt.Errorf("请指定数据库文件或 :memory:")
+		}
 	}
 	cfg := config.DatabaseConfig{
-		Host:       host,
-		Port:       port,
-		User:       user,
-		Password:   password,
-		DBType:     normalizedType,
-		Database:   databaseName,
-		Timeout:    10 * time.Second,
-		Properties: mergeJDBCConnectionProperties(jdbcTestConnectionProperties(normalizedType), properties),
+		Host:            host,
+		Port:            port,
+		User:            user,
+		Password:        password,
+		DBType:          normalizedType,
+		Database:        databaseName,
+		Timeout:         10 * time.Second,
+		Properties:      mergeJDBCConnectionProperties(jdbcTestConnectionProperties(normalizedType), properties),
+		DriverProfileID: strings.TrimSpace(properties["driverProfileID"]),
 	}
+	// 测试连接与正式连接使用同一驱动版本，不把界面选项透传给驱动。
+	delete(cfg.Properties, "driverProfileID")
 	if ds.gateway != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
 		defer cancel()
@@ -818,7 +853,7 @@ func (ds *DatabaseService) GetTableDDLInSchema(sessionID, database, schemaName, 
 	}
 	if ds.gateway != nil {
 		switch session.Config.DBType {
-		case "mysql":
+		case "mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks":
 			escapedTable := escapeMySQLIdentifier(table)
 			query := fmt.Sprintf("SHOW CREATE TABLE `%s`", escapedTable)
 			if database != "" {
@@ -834,14 +869,10 @@ func (ds *DatabaseService) GetTableDDLInSchema(sessionID, database, schemaName, 
 			return &TableDDL{
 				TableName: fmt.Sprint(result.Rows[0][0]),
 				DDL:       fmt.Sprint(result.Rows[0][1]),
-				DBType:    "mysql",
+				DBType:    session.Config.DBType,
 			}, nil
-		case "postgresql", "kingbase", "opengauss":
-			schema, err := ds.GetTableSchemaInSchema(sessionID, database, schemaName, table)
-			if err != nil {
-				return nil, fmt.Errorf("获取表结构失败: %w", err)
-			}
-			return postgreSQLCompatibleTableDDL(table, session.Config.DBType, schema)
+		case "clickhouse", "duckdb", "sqlite":
+			return ds.catalogTableDDL(sessionID, session.Config.DBType, database, schemaName, table)
 		default:
 			schema, err := ds.GetTableSchemaInSchema(sessionID, database, schemaName, table)
 			if err != nil {
@@ -866,6 +897,36 @@ func (ds *DatabaseService) GetTableDDLInSchema(sessionID, database, schemaName, 
 	default:
 		return nil, fmt.Errorf("unsupported database type: %s", session.Config.DBType)
 	}
+}
+
+func (ds *DatabaseService) catalogTableDDL(sessionID, dbType, database, schema, table string) (*TableDDL, error) {
+	literal := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
+	var query string
+	switch dbType {
+	case "sqlite":
+		query = "SELECT sql FROM main.sqlite_master WHERE type IN ('table','view') AND name=" + literal(table)
+	case "duckdb":
+		if schema == "" {
+			schema = "main"
+		}
+		scope := " WHERE database_name = current_database() AND schema_name=" + literal(schema)
+		query = "SELECT sql FROM duckdb_tables()" + scope + " AND table_name=" + literal(table) + " UNION ALL SELECT sql FROM duckdb_views()" + scope + " AND view_name=" + literal(table)
+	case "clickhouse":
+		quote := func(s string) string { return "`" + escapeMySQLIdentifier(strings.ReplaceAll(s, "\\", "\\\\")) + "`" }
+		name := quote(table)
+		if database != "" {
+			name = quote(database) + "." + name
+		}
+		query = "SHOW CREATE TABLE " + name
+	}
+	result, err := ds.ExecuteQuery(sessionID, query)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.Rows) == 0 || len(result.Rows[0]) == 0 {
+		return nil, fmt.Errorf("未找到 %s 的建表语句", table)
+	}
+	return &TableDDL{TableName: table, DBType: dbType, DDL: fmt.Sprint(result.Rows[0][0])}, nil
 }
 
 func postgreSQLCompatibleTableDDL(table, dbType string, schema *config.TableSchema) (*TableDDL, error) {

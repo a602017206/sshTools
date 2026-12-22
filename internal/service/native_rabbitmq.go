@@ -53,10 +53,13 @@ func (p *RabbitMQNativeProvider) Connect(ctx context.Context, cfg NativeDatabase
 		_ = client.Close()
 		return nil, err
 	}
-	return &rabbitMQNativeSession{client: client}, nil
+	return &rabbitMQNativeSession{client: client, messageOperations: newMessageOperations(NativeDatabaseTypeRabbitMQ, client)}, nil
 }
 
-type rabbitMQNativeSession struct{ client RabbitMQNativeClient }
+type rabbitMQNativeSession struct {
+	messageOperations
+	client RabbitMQNativeClient
+}
 
 func (s *rabbitMQNativeSession) ListPrimaryResources(ctx context.Context) ([]NativeResource, error) {
 	queues, err := s.client.ListQueues(ctx)
@@ -144,12 +147,11 @@ type rabbitMQClient struct {
 }
 
 func (c *rabbitMQClient) amqpURL() string {
-	user := url.QueryEscape(c.user)
-	pass := url.QueryEscape(c.password)
+	auth := url.UserPassword(c.user, c.password).String()
 	if c.vhost == "" || c.vhost == "/" {
-		return fmt.Sprintf("amqp://%s:%s@%s:%d/", user, pass, c.host, c.amqpPort)
+		return fmt.Sprintf("amqp://%s@%s:%d/", auth, c.host, c.amqpPort)
 	}
-	return fmt.Sprintf("amqp://%s:%s@%s:%d/%s", user, pass, c.host, c.amqpPort, url.PathEscape(c.vhost))
+	return fmt.Sprintf("amqp://%s@%s:%d/%s", auth, c.host, c.amqpPort, url.PathEscape(c.vhost))
 }
 
 func (c *rabbitMQClient) Ping(ctx context.Context) error {
@@ -175,15 +177,14 @@ func (c *rabbitMQClient) ListQueues(ctx context.Context) ([]string, error) {
 	}
 	names := make([]string, 0, len(queues))
 	for _, item := range queues {
-		if name := strings.TrimSpace(item.Name); name != "" {
-			names = append(names, name)
+		if item.Name != "" {
+			names = append(names, item.Name)
 		}
 	}
 	return names, nil
 }
 
 func (c *rabbitMQClient) DescribeQueue(ctx context.Context, name string) (NativeResourceDetails, error) {
-	name = strings.TrimSpace(name)
 	if name == "" {
 		return NativeResourceDetails{}, fmt.Errorf("RabbitMQ Queue 名称不能为空")
 	}
@@ -219,7 +220,6 @@ func (c *rabbitMQClient) DescribeQueue(ctx context.Context, name string) (Native
 func (c *rabbitMQClient) Close() error {
 	if c.conn != nil {
 		err := c.conn.Close()
-		c.conn = nil
 		return err
 	}
 	return nil
@@ -264,4 +264,98 @@ func (c *rabbitMQClient) fetchQueues(ctx context.Context) ([]rabbitMQQueueInfo, 
 		return nil, fmt.Errorf("解析 RabbitMQ Queue 列表失败: %w", err)
 	}
 	return queues, nil
+}
+
+func (c *rabbitMQClient) sendMessage(ctx context.Context, name string, msg messageWrite) (string, error) {
+	ch, err := c.conn.Channel()
+	if err != nil {
+		return "", err
+	}
+	defer ch.Close()
+	if err = ch.Confirm(false); err != nil {
+		return "", err
+	}
+	returned := ch.NotifyReturn(make(chan amqp.Return, 1))
+	headers := amqp.Table{}
+	for key, value := range msg.Headers {
+		headers[key] = value
+	}
+	contentType := "text/plain"
+	if json.Valid([]byte(msg.Value)) {
+		contentType = "application/json"
+	}
+	confirm, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", name, true, false, amqp.Publishing{
+		Headers: headers, MessageId: msg.Key, Body: []byte(msg.Value), Timestamp: time.Now(), ContentType: contentType,
+	})
+	if err != nil {
+		return "", err
+	}
+	ack, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ack {
+		return "", fmt.Errorf("RabbitMQ 未确认投递")
+	}
+	// 无法路由的 mandatory 消息会先返回再确认。
+	select {
+	case ret, ok := <-returned:
+		if !ok {
+			return "", fmt.Errorf("RabbitMQ 通道已关闭")
+		}
+		return "", fmt.Errorf("消息未路由到队列 %s: %s", name, ret.ReplyText)
+	default:
+		return "队列 " + name, nil
+	}
+}
+
+type rabbitSampleChannel interface {
+	Get(string, bool) (amqp.Delivery, bool, error)
+	Nack(uint64, bool, bool) error
+}
+
+func (c *rabbitMQClient) readMessages(ctx context.Context, name string, q messageRead) ([]messageRecord, error) {
+	ch, err := c.conn.Channel()
+	if err != nil {
+		return nil, err
+	}
+	defer ch.Close()
+	return sampleRabbitMessages(ctx, ch, name, q.Limit)
+}
+
+func sampleRabbitMessages(ctx context.Context, ch rabbitSampleChannel, name string, limit int) (rows []messageRecord, err error) {
+	// 单独通道暂存未确认的投递。整批取完再放回，避免在同一批反复读到第一条。
+	var last uint64
+	defer func() {
+		if last != 0 {
+			if nackErr := ch.Nack(last, true, true); nackErr != nil {
+				err = fmt.Errorf("请求消息重新入队失败: %w", nackErr)
+			}
+		}
+	}()
+	for len(rows) < limit {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		msg, ok, err := ch.Get(name, false)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		last = msg.DeliveryTag
+		row := previewMessage(msg.Body)
+		row.ID = msg.MessageId
+		row.Redelivered = msg.Redelivered
+		row.Headers = msg.Headers
+		if !msg.Timestamp.IsZero() {
+			row.Time = msg.Timestamp.UnixMilli()
+		}
+		rows = append(rows, row)
+		if msg.MessageCount == 0 {
+			break
+		}
+	}
+	return rows, nil
 }

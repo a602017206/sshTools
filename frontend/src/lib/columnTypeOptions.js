@@ -25,6 +25,10 @@ function baseTypes(databaseType) {
   switch (String(databaseType || '').toLowerCase()) {
     case 'mysql':
       return MYSQL_TYPES;
+    case 'sqlite':
+      return ['INTEGER', 'TEXT', 'REAL', 'BLOB', 'NUMERIC', 'VARCHAR', 'BOOLEAN', 'DATE', 'TIMESTAMP'];
+    case 'duckdb':
+      return ['BIGINT', 'INTEGER', 'SMALLINT', 'VARCHAR', 'DOUBLE', 'DECIMAL', 'BOOLEAN', 'UUID', 'DATE', 'TIME', 'TIMESTAMP', 'BLOB', 'JSON'];
     case 'postgresql':
     case 'kingbase':
     case 'opengauss':

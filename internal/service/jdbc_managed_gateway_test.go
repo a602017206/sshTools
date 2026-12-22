@@ -58,6 +58,27 @@ func TestManagedJDBCGatewayReconnectsSessionAfterAgentUnavailable(t *testing.T) 
 	}
 }
 
+func TestManagedJDBCProductScopes(t *testing.T) {
+	for _, tc := range []struct{ kind, db, schema, catalog, wantSchema, preamble string }{
+		{"clickhouse", "events", "", "", "events", "USE `events`"},
+		{"tidb", "orders", "", "orders", "", "USE `orders`"},
+		{"duckdb", "ledger", "finance", "", "finance", `SET search_path TO "finance"`},
+		{"sqlite", "main", "", "", "", ""},
+		{"cockroachdb", "defaultdb", "", "", "public", ""},
+		{"yugabytedb", "yugabyte", "shop", "", "shop", `SET search_path TO "shop"`},
+	} {
+		gateway := NewManagedJDBCGateway(nil)
+		gateway.sessions["test"] = config.DatabaseConfig{DBType: tc.kind}
+		catalog, schema := gateway.objectScope("test", tc.db, tc.schema)
+		if catalog != tc.catalog || schema != tc.wantSchema {
+			t.Errorf("%s got %q %q", tc.kind, catalog, schema)
+		}
+		if got := SQLFilePreamble(tc.kind, tc.db, tc.schema); got != tc.preamble {
+			t.Errorf("%s got %q", tc.kind, got)
+		}
+	}
+}
+
 func TestManagedJDBCGatewayListsMySQLDatabasesThroughQuery(t *testing.T) {
 	client := &managedGatewayClient{queryResult: &jdbcproto.QueryResult{
 		Columns: []string{"Database"},

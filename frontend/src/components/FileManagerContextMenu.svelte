@@ -15,6 +15,8 @@
   export let x = 0;
   export let y = 0;
   export let file = null;
+  export let downloadCount = null;
+  export let downloadPending = false;
   export let currentPath = '/';
   export let favorites = [];
   export let historyEnabled = true;
@@ -105,10 +107,10 @@
       </span>
     </button>
   {/if}
-  <button class="file-manager__menu-item" type="button" disabled={!flags.canDownload} on:click={() => act('downloadTo')}>
+  <button class="file-manager__menu-item" type="button" disabled={downloadPending || (downloadCount === null ? !flags.canDownload : downloadCount === 0)} on:click={() => act('downloadTo')}>
     <span class="file-manager__menu-label">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v12m0 0l-4-4m4 4l4-4M5 20h14" /></svg>
-      下载至
+      {downloadCount > 1 ? `下载选中的 ${downloadCount} 个文件至` : '下载至'}
     </span>
   </button>
   <button class="file-manager__menu-item" type="button" on:click={() => act('uploadFiles')}>

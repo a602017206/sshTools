@@ -1,3 +1,5 @@
+import { sqlDialect, isAnalyticalDatabase, isFileDatabase } from './jdbcProducts.js';
+
 const postgreSQLCategories = [
   { id: 'tables', label: '表', icon: '▦' },
   { id: 'views', label: '视图', icon: '◉' },
@@ -16,11 +18,11 @@ const mySQLCategories = [
 ];
 
 export function isPostgreSQLCompatible(databaseType) {
-  return ['postgresql', 'kingbase', 'opengauss'].includes(String(databaseType || '').toLowerCase());
+  return ['postgresql', 'kingbase', 'opengauss'].includes(sqlDialect(databaseType));
 }
 
 export function databaseObjectCategories(databaseType) {
-  const normalizedType = String(databaseType || '').toLowerCase();
+  const normalizedType = sqlDialect(databaseType);
   if (isPostgreSQLCompatible(normalizedType)) return postgreSQLCategories;
   if (normalizedType === 'mysql') return mySQLCategories;
   return [{ id: 'tables', label: '表', icon: '▦' }];
@@ -28,7 +30,19 @@ export function databaseObjectCategories(databaseType) {
 
 // JDBC 的 getTables 与 getProcedures 是两组独立元数据接口，导航节点必须明确调用目标。
 export function databaseSidebarCategories(databaseType) {
-  const normalizedType = String(databaseType || '').toLowerCase();
+  const normalizedType = sqlDialect(databaseType);
+  if (databaseType === 'clickhouse') {
+    return [
+      { id: 'tables', label: '表', icon: '▦', types: ['TABLE', 'LOG TABLE', 'MEMORY TABLE', 'REMOTE TABLE', 'TEMPORARY TABLE'] },
+      { id: 'views', label: '视图', icon: '◉', types: ['VIEW'] }
+    ];
+  }
+  if (isAnalyticalDatabase(databaseType) || isFileDatabase(databaseType) || ['tidb', 'cockroachdb'].includes(databaseType)) {
+    return [
+      { id: 'tables', label: '表', icon: '▦', types: databaseType === 'duckdb' ? ['TABLE', 'BASE TABLE'] : ['TABLE'] },
+      { id: 'views', label: '视图', icon: '◉', types: ['VIEW'] }
+    ];
+  }
   const tableTypes = normalizedType === 'mysql'
     ? ['TABLE', 'SYSTEM TABLE', 'SYSTEM VIEW']
     : ['TABLE', 'SYSTEM TABLE'];

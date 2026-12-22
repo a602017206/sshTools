@@ -67,9 +67,7 @@ func (s *ManagedJDBCGateway) ExecuteQuery(ctx context.Context, sessionID, query 
 }
 
 func (s *ManagedJDBCGateway) ListTables(ctx context.Context, sessionID, database string) ([]string, error) {
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) ([]string, error) {
-		return gateway.ListTables(ctx, sessionID, database)
-	})
+	return s.ListObjects(ctx, sessionID, database, "", nil)
 }
 
 func (s *ManagedJDBCGateway) ListTablesInSchema(ctx context.Context, sessionID, database, schema string) ([]string, error) {
@@ -79,7 +77,10 @@ func (s *ManagedJDBCGateway) ListTablesInSchema(ctx context.Context, sessionID, 
 func (s *ManagedJDBCGateway) ListObjects(ctx context.Context, sessionID, database, schema string, types []string) ([]string, error) {
 	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) ([]string, error) {
 		metadataSessionID := sessionID
-		metadataCatalog := s.jdbcCatalog(sessionID, database)
+		metadataCatalog, metadataSchema := s.objectScope(sessionID, database, schema)
+		if cfg, ok := s.sessionConfig(sessionID); ok && cfg.DBType == "duckdb" && len(types) == 0 {
+			types = []string{"TABLE", "BASE TABLE"}
+		}
 		if config, needsTemporarySession := s.postgreSQLMetadataSession(sessionID, database); needsTemporarySession {
 			metadataSessionID = fmt.Sprintf("%s-metadata-%d", sessionID, time.Now().UnixNano())
 			if err := gateway.ConnectDatabase(ctx, metadataSessionID, config); err != nil {
@@ -88,7 +89,7 @@ func (s *ManagedJDBCGateway) ListObjects(ctx context.Context, sessionID, databas
 			defer func() { _ = gateway.CloseDatabase(ctx, metadataSessionID) }()
 			metadataCatalog = ""
 		}
-		return gateway.ListObjects(ctx, metadataSessionID, metadataCatalog, schema, types)
+		return gateway.ListObjects(ctx, metadataSessionID, metadataCatalog, metadataSchema, types)
 	})
 }
 
@@ -112,8 +113,12 @@ func (s *ManagedJDBCGateway) ListDatabases(ctx context.Context, sessionID string
 
 	var query string
 	switch cfg.DBType {
-	case "mysql":
+	case "mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks", "clickhouse":
 		query = "SHOW DATABASES"
+	case "sqlite":
+		return []string{"main"}, nil
+	case "duckdb", "cockroachdb", "yugabytedb":
+		query = "SELECT current_database()"
 	case "postgresql", "kingbase":
 		query = "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname"
 	default:
@@ -145,7 +150,8 @@ func (s *ManagedJDBCGateway) GetTableSchemaInSchema(ctx context.Context, session
 // GetTableSchemaInDatabaseAndSchema delegates catalog and schema scoped metadata loading to the active JDBC agent.
 func (s *ManagedJDBCGateway) GetTableSchemaInDatabaseAndSchema(ctx context.Context, sessionID, database, schema, table string) (*config.TableSchema, error) {
 	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) (*config.TableSchema, error) {
-		return gateway.GetTableSchemaInDatabaseAndSchema(ctx, sessionID, s.jdbcCatalog(sessionID, database), schema, table)
+		catalog, scopedSchema := s.objectScope(sessionID, database, schema)
+		return gateway.GetTableSchemaInDatabaseAndSchema(ctx, sessionID, catalog, scopedSchema, table)
 	})
 }
 
@@ -171,6 +177,27 @@ func (s *ManagedJDBCGateway) ActiveSessionConfigs() map[string]config.DatabaseCo
 	return sessions
 }
 
+func (s *ManagedJDBCGateway) objectScope(sessionID, database, schema string) (string, string) {
+	cfg, _ := s.sessionConfig(sessionID)
+	switch cfg.DBType {
+	case "clickhouse":
+		return "", database
+	case "duckdb":
+		if schema == "" {
+			schema = "main"
+		}
+		return "", schema
+	case "sqlite":
+		return "", ""
+	case "cockroachdb", "yugabytedb":
+		if schema == "" {
+			schema = "public"
+		}
+		return "", schema
+	}
+	return s.jdbcCatalog(sessionID, database), schema
+}
+
 func (s *ManagedJDBCGateway) jdbcCatalog(sessionID, database string) string {
 	cfg, ok := s.sessionConfig(sessionID)
 	if !ok {
@@ -180,7 +207,7 @@ func (s *ManagedJDBCGateway) jdbcCatalog(sessionID, database string) string {
 	case "oracle", "dm":
 		// Oracle/达梦的服务名不是 JDBC catalog；传入会导致元数据扫描异常缓慢。
 		return ""
-	case "postgresql", "kingbase", "opengauss":
+	case "postgresql", "kingbase", "opengauss", "cockroachdb", "yugabytedb":
 		// PostgreSQL 兼容数据库在一个连接内按 schema 暴露对象。数据库名并非
 		// 可用于 getTables 的 catalog，传入后会把结果错误过滤为空。
 		return ""

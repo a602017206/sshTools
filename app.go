@@ -53,6 +53,7 @@ type App struct {
 	settingsService       *service.SettingsService
 	devToolsService       *service.DevToolsService
 	dockerService         *service.DockerService
+	tunnelService         *service.TunnelService
 	databaseService       *service.DatabaseService
 	nativeDatabaseService *service.NativeDatabaseService
 	jdbcPaths             service.JDBCPaths
@@ -152,6 +153,7 @@ func (a *App) startup(ctx context.Context) {
 	a.settingsService = service.NewSettingsService(configManager)
 	a.devToolsService = service.NewDevToolsService()
 	a.dockerService = service.NewDockerService(a.connectionService)
+	a.tunnelService = service.NewTunnelService(a.connectionService)
 	a.dockerService.SetDockerExecClosedHandler(func(execSessionID string) {
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "docker:exec-closed:"+execSessionID, map[string]string{})
@@ -268,7 +270,7 @@ func buildJDBCServices(root string, agentJar []byte, deps jdbcServiceDependencie
 	supervisor := service.NewJDBCAgentSupervisor(runtimeService, starter, deps.dialer, agentPath, service.NewJDBCLogPaths(paths).Agent)
 	gateway := service.NewManagedJDBCGateway(supervisor)
 	gateway.SetProfileResolver(func(ctx context.Context, cfg config.DatabaseConfig) (config.JDBCDriverProfile, error) {
-		driver, profile, err := catalog.GetProfile(cfg.DBType, cfg.DriverProfileID)
+		driver, profile, err := catalog.GetProfile(config.JDBCDriverID(cfg.DBType), cfg.DriverProfileID)
 		if err != nil {
 			return config.JDBCDriverProfile{}, err
 		}
@@ -309,6 +311,9 @@ func (a *App) shutdown(context.Context) {
 			fmt.Printf("Failed to close docker sessions: %v\n", err)
 		}
 	}
+	if a.tunnelService != nil {
+		a.tunnelService.CloseAll()
+	}
 	if a.jdbcAgentSupervisor != nil {
 		if err := a.jdbcAgentSupervisor.Close(); err != nil {
 			fmt.Printf("Failed to close JDBC agent: %v\n", err)
@@ -343,11 +348,18 @@ func (a *App) AddConnection(conn config.ConnectionConfig) error {
 
 // UpdateConnection updates an existing SSH connection
 func (a *App) UpdateConnection(conn config.ConnectionConfig) error {
+	// 隧道配置变更前先停止运行中的隧道，避免界面与实际监听不一致。
+	if a.tunnelService != nil {
+		_ = a.tunnelService.Stop(conn.ID)
+	}
 	return a.connectionService.UpdateConnection(conn)
 }
 
 // RemoveConnection removes an SSH connection
 func (a *App) RemoveConnection(id string) error {
+	if a.tunnelService != nil {
+		_ = a.tunnelService.Stop(id)
+	}
 	return a.connectionService.RemoveConnection(id)
 }
 
@@ -1639,6 +1651,17 @@ func (a *App) ImportConnectionsFromFileWithPassphrase(filePath, passphrase strin
 	return a.ImportConnectionsWithPassphrase(string(data), passphrase)
 }
 
+// SelectDatabaseFile opens an existing SQLite or DuckDB file.
+func (a *App) SelectDatabaseFile() (string, error) {
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择本地数据库",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "SQLite / DuckDB", Pattern: "*.db;*.sqlite;*.sqlite3;*.duckdb;*.ddb"},
+			{DisplayName: "所有文件", Pattern: "*"},
+		},
+	})
+}
+
 // SelectImportFile opens a file picker for selecting connection import file
 func (a *App) SelectImportFile() (string, error) {
 	filePath, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
@@ -1934,7 +1957,7 @@ func jdbcConnectionName(connection config.ConnectionConfig) string {
 }
 
 func isJDBCDriverProfileInUse(driverID string, target config.JDBCDriverProfile, databaseType, profileID string, catalog *service.DriverCatalogService) bool {
-	if databaseType != driverID {
+	if config.JDBCDriverID(databaseType) != driverID {
 		return false
 	}
 	profileID = strings.TrimSpace(profileID)

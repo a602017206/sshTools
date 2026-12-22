@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { filterNativeResources } from '../../lib/nativeDatabaseOperations.js';
   import { nativeDatabaseWorkspace } from '../../lib/nativeDatabaseWorkspace.js';
   import { nativeCopilotObjectKind } from '../../lib/copilotContext.js';
   import { copilotStore } from '../../stores/copilot.js';
@@ -8,6 +9,8 @@
   export let dbConfig = null;
 
   let resources = [];
+  let search = '';
+  $: visible = filterNativeResources(resources, search);
   let childrenByParent = {};
   let expanded = new Set();
   let loading = false;
@@ -27,7 +30,7 @@
     });
   }
 
-  onMount(loadResources);
+  onMount(() => { loadResources(); });
 
   async function loadResources() {
     if (!window.wailsBindings || !sessionId) return;
@@ -117,11 +120,12 @@
         <div class="native-database-panel__toolbar native-database-panel__toolbar--resources">
           <div class="native-database-panel__summary native-database-panel__resource-count">
             <span>{workspace.resourceLabel}</span>
-            <strong>{resources.length}</strong>
+            <input class="resource-search" type="search" aria-label="搜索资源" placeholder="按名称过滤" bind:value={search} />
+            <strong>{visible.length} / {resources.length}</strong>
           </div>
         </div>
         <ul class="native-database-panel__tree">
-          {#each resources as resource}
+          {#each visible as resource}
             <li class:expanded={expanded.has(resource.name)} class:selected={selectedResource === resource.name && !selectedParent}>
               {#if workspace.canExpand}
                 <button
@@ -197,9 +201,10 @@
 </section>
 
 <style>
-  .native-database-panel { height: 100%; overflow: auto; padding: 20px; background: var(--bg-primary); color: var(--text-primary); }
+  .native-database-panel { height: 100%; container: native / inline-size; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-primary); color: var(--text-primary); }
+  .resource-search { min-width: 0; flex: 1; margin: 0 10px; padding: 5px 8px; border: 1px solid var(--border-primary); background: var(--bg-input); color: var(--text-primary); border-radius: 5px; }
   .native-database-panel__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border-primary); }
-  h3 { margin: 3px 0 4px; font-size: 18px; line-height: 1.3; }
+  h3 { margin: 3px 0 4px; font-size: 14px; line-height: 1.3; }
   p { max-width: 680px; margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
   .native-database-panel__eyebrow { color: var(--accent-primary); font-size: 11px; font-weight: 750; letter-spacing: 0.08em; }
   .native-database-panel__refresh { flex: 0 0 auto; min-height: 32px; padding: 0 12px; border: 1px solid var(--border-primary); border-radius: 5px; background: var(--bg-secondary); color: var(--text-primary); cursor: pointer; }
@@ -212,20 +217,19 @@
   .native-database-panel__tree, .native-database-panel__children { margin: 0; padding: 0; list-style: none; }
   .native-database-panel__tree { border: 1px solid var(--border-primary); border-top: 0; border-radius: 0 0 6px 6px; overflow: hidden; }
   .native-database-panel__resource, .native-database-panel__child { display: flex; align-items: center; width: 100%; min-height: 40px; gap: 9px; padding: 8px 12px; border: 0; background: var(--bg-secondary); color: var(--text-primary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
-  .native-database-panel__resource.selected, .native-database-panel__child.selected, .native-database-panel__resource--leaf.selected { background: #eff6f5; color: #0e6674; }
+  .native-database-panel__resource.selected, .native-database-panel__child.selected, .native-database-panel__resource--leaf.selected { background: var(--accent-subtle); color: var(--accent-hover); }
   .native-database-panel__children { padding: 2px 0 7px 33px; background: var(--bg-primary); }
-  .native-database-panel__details pre { max-width: 100%; max-height: 280px; margin: 8px 0 0; overflow: auto; padding: 9px; border: 1px solid #d9e0e4; border-radius: 4px; background: #fff; font: 10px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .native-database-panel { padding: 0; display: flex; flex-direction: column; overflow: hidden; background: #f7f8f5; color: #1d2935; font-family: "PingFang SC", "Hiragino Sans GB", -apple-system, sans-serif; }
-  .native-database-panel__context { min-height: 64px; padding: 0 20px; align-items: center; background: #fff; border-bottom-color: #d9e0e4; }
+  .native-database-panel__details pre { max-width: 100%; max-height: 280px; margin: 8px 0 0; overflow: auto; padding: 9px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-secondary); font: 10px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .native-database-panel__context { padding: 10px 16px; align-items: center; background: var(--bg-secondary); border-bottom-color: var(--border-primary); }
   .native-database-panel__body { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 280px; overflow: hidden; }
-  .native-database-panel__content { min-width: 0; overflow: auto; padding: 16px; background: #fff; }
-  .native-database-panel__inspector { min-width: 0; padding: 18px 16px; border-left: 1px solid #d9e0e4; background: #f7f8f5; overflow: auto; }
-  .native-database-panel__inspector h4 { margin: 0 0 14px; color: #31414d; font-size: 11px; letter-spacing: .04em; }
+  .native-database-panel__content { min-width: 0; overflow: auto; padding: 16px; background: var(--bg-secondary); }
+  .native-database-panel__inspector { min-width: 0; padding: 18px 16px; border-left: 1px solid var(--border-primary); background: var(--bg-tertiary); overflow: auto; }
+  .native-database-panel__inspector h4 { margin: 0 0 14px; color: var(--text-primary); font-size: 11px; letter-spacing: .04em; }
   .native-database-panel__inspector dl { margin: 0; display: grid; gap: 12px; }
   .native-database-panel__inspector dl div { display: grid; gap: 3px; }
-  .native-database-panel__inspector dt { color: #7b8791; font-size: 11px; }
-  .native-database-panel__inspector dd { margin: 0; color: #31414d; font-size: 12px; overflow-wrap: anywhere; }
-  @media (max-width: 760px) {
+  .native-database-panel__inspector dt { color: var(--text-secondary); font-size: 11px; }
+  .native-database-panel__inspector dd { margin: 0; color: var(--text-primary); font-size: 12px; overflow-wrap: anywhere; }
+  @container native (max-width: 690px) {
     .native-database-panel__body { grid-template-columns: 1fr !important; }
     .native-database-panel__inspector { display: none; }
   }

@@ -5,7 +5,8 @@ export const ASSET_DOMAINS = [
   { id: 'cache', label: '缓存', shortLabel: '缓存' },
   { id: 'search', label: '搜索', shortLabel: '搜索' },
   { id: 'mq', label: '消息队列', shortLabel: '消息' },
-  { id: 'docker', label: 'Docker', shortLabel: '容器' }
+  { id: 'docker', label: 'Docker', shortLabel: '容器' },
+  { id: 'tunnel', label: '隧道', shortLabel: '隧道' }
 ];
 
 const CACHE_DB_TYPES = new Set(['redis', 'memcached', 'keydb']);
@@ -40,6 +41,7 @@ export function resolveAssetDomain(asset) {
   }
 
   const type = String(asset.type || 'ssh').toLowerCase();
+  if (type === 'tunnel') return 'tunnel';
   if (type === 'docker') return 'docker';
   if (type === 'ssh' || type === 'server') return 'ssh';
 
@@ -73,6 +75,8 @@ export function defaultAssetTypeForDomain(domainId) {
       return { assetType: 'database', dbType: 'kafka' };
     case 'docker':
       return { assetType: 'docker', dbType: '' };
+    case 'tunnel':
+      return { assetType: 'tunnel', dbType: '' };
     case 'database':
       return { assetType: 'database', dbType: 'mysql' };
     default:

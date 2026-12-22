@@ -6,6 +6,10 @@ export function AddConnection(arg1) {
   return window['go']['main']['App']['AddConnection'](arg1);
 }
 
+export function ApplyTableRows(arg1, arg2) {
+  return window['go']['main']['App']['ApplyTableRows'](arg1, arg2);
+}
+
 export function BindSessionConnection(arg1, arg2) {
   return window['go']['main']['App']['BindSessionConnection'](arg1, arg2);
 }
@@ -298,6 +302,10 @@ export function GetTransferStatus(arg1) {
   return window['go']['main']['App']['GetTransferStatus'](arg1);
 }
 
+export function GetTunnelStatus(arg1) {
+  return window['go']['main']['App']['GetTunnelStatus'](arg1);
+}
+
 export function GetVersion() {
   return window['go']['main']['App']['GetVersion']();
 }
@@ -530,6 +538,10 @@ export function SaveRemoteTextFile(arg1, arg2, arg3) {
   return window['go']['main']['App']['SaveRemoteTextFile'](arg1, arg2, arg3);
 }
 
+export function SaveTableExport(arg1, arg2, arg3) {
+  return window['go']['main']['App']['SaveTableExport'](arg1, arg2, arg3);
+}
+
 export function SearchDirectories(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['SearchDirectories'](arg1, arg2, arg3, arg4, arg5);
 }
@@ -540,6 +552,10 @@ export function SearchSessionLogs(arg1, arg2, arg3) {
 
 export function SelectBackgroundImage() {
   return window['go']['main']['App']['SelectBackgroundImage']();
+}
+
+export function SelectDatabaseFile() {
+  return window['go']['main']['App']['SelectDatabaseFile']();
 }
 
 export function SelectDownloadDirectory() {
@@ -568,6 +584,10 @@ export function SelectSQLFile() {
 
 export function SelectSSHKeyFile() {
   return window['go']['main']['App']['SelectSSHKeyFile']();
+}
+
+export function SelectTableImportFile() {
+  return window['go']['main']['App']['SelectTableImportFile']();
 }
 
 export function SelectUploadDirectory() {
@@ -654,12 +674,28 @@ export function StartSQLFile(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['StartSQLFile'](arg1, arg2, arg3, arg4);
 }
 
+export function StartTunnel(arg1) {
+  return window['go']['main']['App']['StartTunnel'](arg1);
+}
+
+export function StartTunnelRule(arg1, arg2) {
+  return window['go']['main']['App']['StartTunnelRule'](arg1, arg2);
+}
+
 export function StopDockerContainer(arg1, arg2) {
   return window['go']['main']['App']['StopDockerContainer'](arg1, arg2);
 }
 
 export function StopDockerContainerLogs(arg1, arg2) {
   return window['go']['main']['App']['StopDockerContainerLogs'](arg1, arg2);
+}
+
+export function StopTunnel(arg1) {
+  return window['go']['main']['App']['StopTunnel'](arg1);
+}
+
+export function StopTunnelRule(arg1, arg2) {
+  return window['go']['main']['App']['StopTunnelRule'](arg1, arg2);
 }
 
 export function SuggestCommands(arg1, arg2, arg3) {

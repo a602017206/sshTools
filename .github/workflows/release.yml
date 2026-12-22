@@ -457,16 +457,27 @@ jobs:
             artifacts/AHaSSHTools-android/*.apk
             artifacts/AHaSSHTools-ios/*.ipa
           body: |
-            
-            # 更新说明：
-            - 版本号：${{ github.ref_name }}
-            - 更新时间：${{ github.event.release.published_at }}
-            - 更新内容：
-              - 新增功能：
-                - Docker 工作区列表搜索：容器 / 镜像 / 网络 / 卷四类资源各自独立搜索框，按可见列即时过滤（不区分大小写）；容器可与「仅运行中」组合使用
-              
-            
-            ## AHaSSHTools ${{ github.ref_name }}
+            ## AHaSSHTools ${{ github.ref_name }} 更新说明
+
+            ### SQL 编辑与执行
+            - 新增独立查询标签页。新建查询和表格的 SQL 页都支持行号、语法高亮、SQL 格式化、表名和字段名补全。
+            - 点击「运行当前语句」或按 `Ctrl / ⌘ + Shift + Enter`，只执行光标所在的语句。`Ctrl / ⌘ + Enter` 执行选区，无选区时执行全文。
+            - 多条 SQL 按顺序执行，结果分标签展示。遇错停止并保留之前的结果，标明失败位置和未执行条数。
+            - 执行 DDL、DML 后可查看成功状态、耗时和已执行的 SQL。驱动返回影响行数时，更新、插入和删除也会显示行数。
+
+            ### 数据库与表管理
+            - 新增 MariaDB、DuckDB、ClickHouse 驱动，扩展 TiDB、OceanBase、Doris、StarRocks、CockroachDB 和 YugabyteDB 兼容连接。
+            - 表设计支持字段查找、索引管理和 DDL 预览。新增表单和长字段编辑，支持按列导出 CSV、JSON 或 INSERT 脚本，导入和按主键单向同步前可逐行确认变更。
+            - 修复表格排序、筛选后可能写错行的问题，区分 NULL 与空字符串，改进表字段匹配、大对象读取及未保存修改保护。
+            - 修复 Redis 扫描遇空页提前结束、切库后显示旧详情和带空格键名处理问题。
+
+            ### 消息队列与 Elasticsearch
+            - Kafka、RabbitMQ、RocketMQ 新增消息调试，默认使用会话内模拟，可切换真实集群发送消息和限量读取。
+            - Elasticsearch 新增结构化筛选、时间分布和高频值图表、查询保存、集群监控、分词测试与模板管理。修复长整数和高精度小数在编辑时可能丢失精度的问题。
+
+            ### SSH 隧道与文件管理
+            - 独立 SSH 隧道支持本地转发、远程转发和 SOCKS5 代理，可按隧道或单条规则启停。关闭管理标签页后仍可运行，重启应用后保留配置，需手动启动。
+            - 文件管理支持复选框、Ctrl / ⌘ 多选、Shift 连选和全选，可一次上传或下载多个文件。批量下载暂不递归处理目录。
 
             ### 下载说明
 
@@ -499,7 +510,7 @@ jobs:
             **iOS（未签名）**:
             - 下载 `AHaSSHTools-ios-unsigned.ipa`；该包没有 Apple 签名，无法直接安装，
               需用 AltStore / Sideloadly 等工具在设备上自签后使用
-            
+
             更多信息请访问 [项目主页](https://github.com/${{ github.repository }})
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

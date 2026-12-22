@@ -31,7 +31,11 @@ export function sessionTabCloseMenuFlags(orderedIds, targetId) {
 export function batchCloseNeedsConfirm(sessions, idsToClose) {
   const idSet = new Set(idsToClose || []);
   return (sessions || []).some(
-    (session) => idSet.has(session?.sessionId) && session.type !== 'database' && session.connected
+    (session) =>
+      idSet.has(session?.sessionId) &&
+      session.type !== 'database' &&
+      session.type !== 'tunnel' &&
+      session.connected
   );
 }
 
@@ -55,6 +59,12 @@ export function batchCloseConfirmCopy(idsToClose, sessions) {
     return {
       title: '关闭 Docker 连接',
       message: '确定要关闭此 Docker 连接吗？',
+    };
+  }
+  if (target?.type === 'tunnel') {
+    return {
+      title: '关闭隧道页签',
+      message: '关闭页签不会停止隧道，转发会继续运行。',
     };
   }
   return {

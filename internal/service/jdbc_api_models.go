@@ -3,6 +3,7 @@ package service
 import "AHaSSHTools/internal/config"
 
 type DriverView struct {
+	Category           string                     `json:"category"`
 	ID                 string                     `json:"id"`
 	Name               string                     `json:"name"`
 	RecommendedVersion string                     `json:"recommendedVersion"`

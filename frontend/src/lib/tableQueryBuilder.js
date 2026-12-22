@@ -1,3 +1,5 @@
+import { initialSchemaName, sqlDialect as normalizeDatabaseType } from './jdbcProducts.js';
+
 const nullOperations = new Set(['is_null', 'is_not_null']);
 const listOperations = new Set(['in', 'not_in']);
 const schemaScopedTypes = new Set(['postgresql', 'kingbase', 'opengauss', 'oracle', 'sqlserver', 'dm']);
@@ -25,14 +27,11 @@ export function operationUsesList(operation) {
   return listOperations.has(operation);
 }
 
-function normalizeDatabaseType(databaseType) {
-  return String(databaseType || '').toLowerCase();
-}
-
 function quoteIdentifier(identifier, databaseType) {
   const dialect = normalizeDatabaseType(databaseType);
-  if (dialect === 'mysql') {
-    return `\`${String(identifier).replaceAll('`', '``')}\``;
+  if (dialect === 'mysql' || dialect === 'clickhouse') {
+    const name = dialect === 'clickhouse' ? String(identifier).replaceAll('\\', '\\\\') : String(identifier);
+    return `\`${name.replaceAll('`', '``')}\``;
   }
   if (dialect === 'sqlserver') {
     return `[${String(identifier).replaceAll(']', ']]')}]`;
@@ -43,12 +42,19 @@ function quoteIdentifier(identifier, databaseType) {
 export function buildQualifiedTableName({ databaseType, databaseName = '', schemaName = '', tableName = '' } = {}) {
   if (!tableName) return '';
   const dialect = normalizeDatabaseType(databaseType);
-  const parts = schemaScopedTypes.has(dialect) ? [schemaName, tableName] : [databaseName, tableName];
+  if (dialect === 'duckdb' || dialect === 'sqlite') {
+    return [dialect === 'sqlite' ? 'main' : schemaName || 'main', tableName].map(part => quoteIdentifier(part, dialect)).join('.');
+  }
+  const scope = schemaName || initialSchemaName(databaseType);
+  const parts = schemaScopedTypes.has(dialect) ? [scope, tableName] : [databaseName, tableName];
   return parts.filter(Boolean).map(part => quoteIdentifier(part, dialect)).join('.');
 }
 
-function quoteLiteral(value) {
-  return `'${String(value).replaceAll("'", "''")}'`;
+export function quoteTextLiteral(value, databaseType) {
+  const text = ['mysql', 'clickhouse'].includes(normalizeDatabaseType(databaseType))
+    ? String(value).replaceAll('\\', '\\\\')
+    : String(value);
+  return `'${text.replaceAll("'", "''")}'`;
 }
 
 function listValues(value) {
@@ -61,6 +67,7 @@ function buildPredicate(rule, databaseType) {
 
   const field = quoteIdentifier(rule.field, databaseType);
   const value = String(rule.value ?? '');
+  const quoteLiteral = text => quoteTextLiteral(text, databaseType);
   const operatorMap = {
     contains: `${field} LIKE ${quoteLiteral(`%${value}%`)}`,
     not_contains: `${field} NOT LIKE ${quoteLiteral(`%${value}%`)}`,

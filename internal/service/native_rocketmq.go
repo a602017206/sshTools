@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	"github.com/apache/rocketmq-client-go/v2/admin"
+	"github.com/apache/rocketmq-client-go/v2/consumer"
 	"github.com/apache/rocketmq-client-go/v2/primitive"
+	"github.com/apache/rocketmq-client-go/v2/producer"
+	"github.com/google/uuid"
 )
 
 type RocketMQNativeClient interface {
@@ -51,10 +54,13 @@ func (p *RocketMQNativeProvider) Connect(ctx context.Context, cfg NativeDatabase
 		_ = client.Close()
 		return nil, err
 	}
-	return &rocketMQNativeSession{client: client}, nil
+	return &rocketMQNativeSession{client: client, messageOperations: newMessageOperations(NativeDatabaseTypeRocketMQ, client)}, nil
 }
 
-type rocketMQNativeSession struct{ client RocketMQNativeClient }
+type rocketMQNativeSession struct {
+	messageOperations
+	client RocketMQNativeClient
+}
 
 func (s *rocketMQNativeSession) ListPrimaryResources(ctx context.Context) ([]NativeResource, error) {
 	topics, err := s.client.ListTopics(ctx)
@@ -106,12 +112,18 @@ func (rocketMQDefaultFactory) New(_ context.Context, cfg NativeDatabaseConfig) (
 	if err != nil {
 		return nil, fmt.Errorf("创建 RocketMQ Admin 失败: %w", err)
 	}
-	return &rocketMQAdminClient{admin: adm, nameserver: addr}, nil
+	return &rocketMQAdminClient{
+		admin: adm, nameserver: addr,
+		credentials: primitive.Credentials{AccessKey: user, SecretKey: password},
+		debugGroup:  "sshTools_debug_" + uuid.NewString(),
+	}, nil
 }
 
 type rocketMQAdminClient struct {
-	admin      admin.Admin
-	nameserver string
+	admin       admin.Admin
+	nameserver  string
+	credentials primitive.Credentials
+	debugGroup  string
 }
 
 func (c *rocketMQAdminClient) Ping(ctx context.Context) error {
@@ -192,4 +204,129 @@ func (c *rocketMQAdminClient) Close() error {
 		return nil
 	}
 	return c.admin.Close()
+}
+
+func (c *rocketMQAdminClient) queue(ctx context.Context, name string, route messageRoute) (*primitive.MessageQueue, error) {
+	queues, err := c.admin.FetchPublishMessageQueues(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range queues {
+		if q != nil && q.BrokerName == route.Broker && q.QueueId == int(*route.Partition) {
+			return &primitive.MessageQueue{Topic: name, BrokerName: q.BrokerName, QueueId: q.QueueId}, nil
+		}
+	}
+	return nil, fmt.Errorf("队列路由已改变，请刷新 Topic")
+}
+
+func (c *rocketMQAdminClient) sendMessage(ctx context.Context, name string, msg messageWrite) (string, error) {
+	queue, err := c.queue(ctx, name, msg.messageRoute)
+	if err != nil {
+		return "", err
+	}
+	p, err := producer.NewDefaultProducer(
+		producer.WithInstanceName(uuid.NewString()), producer.WithGroupName("sshTools_debug_producer"),
+		producer.WithNsResolver(primitive.NewPassthroughResolver([]string{c.nameserver})),
+		producer.WithCredentials(c.credentials), producer.WithRetry(0), producer.WithQueueSelector(producer.NewManualQueueSelector()))
+	if err != nil {
+		return "", err
+	}
+	if err = p.Start(); err != nil {
+		return "", err
+	}
+	defer p.Shutdown()
+	record := primitive.NewMessage(name, []byte(msg.Value))
+	record.Queue = queue
+	if msg.Key != "" {
+		record.WithKeys([]string{msg.Key})
+	}
+	if msg.Tag != "" {
+		record.WithTag(msg.Tag)
+	}
+	result, err := p.SendSync(ctx, record)
+	if err != nil {
+		return "", err
+	}
+	if result.Status != primitive.SendOK {
+		return "", fmt.Errorf("RocketMQ 返回状态 %d，请核对投递结果", result.Status)
+	}
+	return fmt.Sprintf("%s / %d · Offset %d · %s", queue.BrokerName, queue.QueueId, result.QueueOffset, result.MsgID), nil
+}
+
+func (c *rocketMQAdminClient) readMessages(ctx context.Context, name string, q messageRead) ([]messageRecord, error) {
+	queue, err := c.queue(ctx, name, q.messageRoute)
+	if err != nil {
+		return nil, err
+	}
+	// 只用 PullFrom，禁止后台分配队列和自动提交。
+	reader, err := consumer.NewPullConsumer(consumer.WithGroupName(c.debugGroup), consumer.WithInstance(uuid.NewString()),
+		consumer.WithNsResolver(primitive.NewPassthroughResolver([]string{c.nameserver})),
+		consumer.WithCredentials(c.credentials), consumer.WithAutoCommit(false),
+		consumer.WithStrategy(func(string, string, []*primitive.MessageQueue, []string) []*primitive.MessageQueue { return nil }))
+	if err != nil {
+		return nil, err
+	}
+	if err = reader.Subscribe(name, consumer.MessageSelector{}); err != nil {
+		return nil, err
+	}
+	if err = reader.Start(); err != nil {
+		return nil, err
+	}
+	defer reader.Shutdown()
+	return pullRocketMessages(ctx, reader, queue, q)
+}
+
+type rocketPuller interface {
+	PullFrom(context.Context, *primitive.MessageQueue, int64, int) (*primitive.PullResult, error)
+}
+
+func pullRocketMessages(ctx context.Context, reader rocketPuller, queue *primitive.MessageQueue, q messageRead) ([]messageRecord, error) {
+	var offset int64
+	if q.Start == "offset" {
+		offset, _ = strconv.ParseInt(q.Offset, 10, 64)
+	}
+	// 从响应中的保留范围确定首尾位置，避免把过期位点当成空队列。
+	count := q.Limit
+	if q.Start == "latest" {
+		count = 1
+	}
+	result, err := reader.PullFrom(ctx, queue, offset, count)
+	if err != nil {
+		return nil, err
+	}
+	if q.Start != "offset" && result.MaxOffset > result.MinOffset {
+		target := result.MinOffset
+		if q.Start == "latest" {
+			target = max(target, result.MaxOffset-int64(q.Limit))
+		}
+		if target != offset || count != q.Limit {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			result, err = reader.PullFrom(ctx, queue, target, q.Limit)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	switch result.Status {
+	case primitive.PullNoNewMsg, primitive.PullNoMsgMatched:
+		return nil, nil
+	case primitive.PullOffsetIllegal:
+		return nil, fmt.Errorf("位点不在可读范围 [%d, %d)", result.MinOffset, result.MaxOffset)
+	case primitive.PullFound:
+	default:
+		return nil, fmt.Errorf("RocketMQ 拉取失败，状态 %d", result.Status)
+	}
+	rows := make([]messageRecord, 0, q.Limit)
+	for _, msg := range result.GetMessageExts() {
+		row := previewMessage(msg.Body)
+		row.ID = msg.MsgId
+		row.Key = msg.GetKeys()
+		row.Tag = msg.GetTags()
+		row.Time = msg.StoreTimestamp
+		row.Offset = strconv.FormatInt(msg.QueueOffset, 10)
+		rows = append(rows, row)
+	}
+	return rows, nil
 }

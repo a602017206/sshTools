@@ -2,6 +2,7 @@ export const APP_MODES = [
   { id: 'ssh', label: 'SSH 会话' },
   { id: 'database', label: '数据' },
   { id: 'docker', label: '容器' },
+  { id: 'tunnel', label: '隧道' },
   { id: 'overview', label: '状态墙' }
 ];
 
@@ -35,6 +36,7 @@ export function resolveMode(mode) {
 export function modeForAsset(asset) {
   if (asset?.type === 'database') return 'database';
   if (asset?.type === 'docker') return 'docker';
+  if (asset?.type === 'tunnel') return 'tunnel';
   return 'ssh';
 }
 
@@ -50,6 +52,10 @@ export function isDockerExecSession(session) {
   return session?.type === 'docker-exec';
 }
 
+export function isTunnelSession(session) {
+  return session?.type === 'tunnel';
+}
+
 /** SSH / 数据库 / Docker 模式各自只展示对应类型的会话标签 */
 export function sessionMatchesMode(session, mode) {
   const resolved = resolveMode(mode);
@@ -59,7 +65,10 @@ export function sessionMatchesMode(session, mode) {
   if (resolved === 'docker') {
     return isDockerSession(session) || isDockerExecSession(session);
   }
-  return !isDatabaseSession(session) && !isDockerSession(session) && !isDockerExecSession(session);
+  if (resolved === 'tunnel') {
+    return isTunnelSession(session);
+  }
+  return !isDatabaseSession(session) && !isDockerSession(session) && !isDockerExecSession(session) && !isTunnelSession(session);
 }
 
 export function resolveSshToolTab(tab) {
@@ -88,6 +97,13 @@ export function getWorkspaceMeta(workspace) {
     return {
       title: '容器',
       description: '连接 Docker 引擎后浏览与管理容器。',
+      available: true
+    };
+  }
+  if (mode === 'tunnel') {
+    return {
+      title: '隧道',
+      description: '无需打开终端即可启动本地转发、远程转发与 SOCKS5 代理。',
       available: true
     };
   }

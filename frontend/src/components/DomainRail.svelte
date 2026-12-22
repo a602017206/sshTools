@@ -31,6 +31,8 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M10.5 4a6.5 6.5 0 014.96 10.7l3.92 3.92-1.41 1.41-3.92-3.92A6.5 6.5 0 1110.5 4zm0 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9z"/></svg>
       {:else if domain.id === 'mq'}
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 6h4v12H4V6zm6 3h4v9h-4V9zm6-5h4v14h-4V4z"/></svg>
+      {:else if domain.id === 'tunnel'}
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 7a2 2 0 012-2h3.6a2 2 0 011.6.8l1.2 1.6H19a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7zm4.2 4.6a1.4 1.4 0 100 2.8 1.4 1.4 0 000-2.8zm9.6 0a1.4 1.4 0 100 2.8 1.4 1.4 0 000-2.8zM9.5 12h5v2h-5v-2z"/></svg>
       {:else}
         <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 8h4v3H4V8zm5 0h4v3H9V8zm5 0h4v3h-4V8zM6.5 12h3v3h-3v-3zm4 0h3v3h-3v-3zM4 18h16v2H4v-2z"/></svg>
       {/if}

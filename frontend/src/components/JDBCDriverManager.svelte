@@ -19,6 +19,7 @@
   } from '../../wailsjs/go/main/App.js';
   import { jdbcProfileActionState } from '../lib/jdbcDriverProfileState.js';
   import { jdbcDriverRemovalConfirmation } from '../lib/jdbcDriverRemovalState.js';
+  import { jdbcProducts } from '../lib/jdbcProducts.js';
   import { JDBC_DRIVER_CATEGORIES, categoryLabel } from '../lib/databaseTypeCatalog.js';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
 
@@ -48,7 +49,8 @@
   let pendingRemoval = null;
 
   $: filteredDrivers = drivers.filter((driver) => {
-    const text = `${driver.name || ''} ${driver.id || ''} ${driver.category || ''}`.toLowerCase();
+    const compatible = jdbcProducts.filter(item => item.driver === driver.id).map(item => item.label).join(' ');
+    const text = `${compatible} ${driver.name || ''} ${driver.id || ''} ${driver.category || ''}`.toLowerCase();
     const matchesSearch = text.includes(search.trim().toLowerCase());
     const matchesFilter =
       filter === 'all' ||
@@ -417,7 +419,7 @@
           <small>{categoryCounts[category.id] || 0}</small>
         </button>
       {/each}
-      <p class="jdbc-manager__category-hint">Kafka / RocketMQ / RabbitMQ 为内置原生连接，无需安装 JDBC 驱动。</p>
+      <p class="jdbc-manager__category-hint">搜索兼容产品可找到共用的 MySQL 或 PostgreSQL 驱动。消息队列使用内置连接。</p>
     </nav>
 
     <aside class="jdbc-manager__list">

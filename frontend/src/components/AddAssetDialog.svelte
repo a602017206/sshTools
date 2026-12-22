@@ -1,4 +1,6 @@
 <script>
+  import DatabaseTypePicker from './DatabaseTypePicker.svelte';
+  import { jdbcProducts, jdbcProduct, jdbcDriverId, isFileDatabase } from '../lib/jdbcProducts.js';
   import Dialog from './ui/Dialog.svelte';
   import { assetsStore } from '../stores.js';
   import { buildJDBCConnectionOptions } from '../lib/jdbcConnectionOptions.js';
@@ -12,6 +14,14 @@
   import { applyPreferredGroupToFormData, resolvePreferredConnectionGroup } from '../lib/assetGroupTree.js';
   import { TERMINAL_CHARSET_OPTIONS, normalizeTerminalCharset } from '../lib/terminalCharset.js';
   import { buildDockerMetadata } from '../lib/dockerTransport.js';
+  import {
+    TUNNEL_RULE_KINDS,
+    buildTunnelRulesPayload,
+    newTunnelRule,
+    ruleNeedsTarget,
+    tunnelRulesFromAsset,
+    validateTunnelRules
+  } from '../lib/tunnelRules.js';
 
   export let isOpen = false;
   export let onAdd = () => {};
@@ -28,6 +38,9 @@
   let dockerTransport = 'local'; // local | ssh | tcp
   let dockerSshConnectionId = '';
   let dockerExtraMetadata = {}; // 编辑时保留 socket_path / remote_socket / cli_fallback / tls
+  let tunnelRules = [newTunnelRule('local')];
+  let tunnelServerId = '';
+  let tunnelError = '';
   let sshConnections = [];
   let sshConnectionsLoaded = false;
   const dockerTransportOptions = [
@@ -52,6 +65,31 @@
   const passwordInputClass = `${inputClass} pr-10`;
   const choiceClass = (active) => `p-2 rounded-lg border-2 transition-all ops-choice ${active ? 'ops-choice-active' : ''}`;
   const authChoiceClass = (active) => `flex-1 px-3 py-1.5 rounded-md border-2 transition-all ops-choice ${active ? 'ops-choice-active' : ''}`;
+  let browsingTypes = false;
+  $: if (!isOpen) browsingTypes = false;
+  // 同一轮先判断是否为新请求，再更新上一次的状态，避免响应式赋值提前覆盖旧值。
+  $: {
+    if (wasOpen && !isOpen) {
+      resetForm();
+      editingAsset = null;
+      cloningAsset = null;
+      appliedCloningAsset = null;
+    } else if (isOpen) {
+      const newRequest = shouldResetBlankConnectionForm({
+        isOpen,
+        requestVersion: dialogRequestVersion,
+        appliedRequestVersion: appliedDialogRequestVersion,
+        editingAsset,
+        cloningAsset
+      });
+      if (newRequest || (!wasOpen && !editingAsset && !cloningAsset)) resetForm();
+      if (!wasOpen && editingAsset) editingAssetLoaded = false;
+      if (shouldApplyClone({ isOpen, cloningAsset, appliedCloningAsset })) applyCloningAsset();
+      appliedDialogRequestVersion = dialogRequestVersion;
+    }
+    wasOpen = isOpen;
+  }
+  $: product = jdbcProduct(formData.dbType);
   const databaseTypes = [
     { value: 'mysql', label: 'MySQL', port: '3306' },
     { value: 'postgresql', label: 'PostgreSQL', port: '5432' },
@@ -61,6 +99,7 @@
     { value: 'dm', label: '达梦 DM', port: '5236' },
     { value: 'kingbase', label: '人大金仓 Kingbase', port: '54321' },
     { value: 'opengauss', label: 'openGauss', port: '5432' },
+    ...jdbcProducts,
     { value: 'redis', label: 'Redis / KeyDB', port: '6379' },
     { value: 'mongodb', label: 'MongoDB', port: '27017' },
     { value: 'elasticsearch', label: 'Elasticsearch / OpenSearch', port: '9200' },
@@ -101,21 +140,24 @@
   $: availableGroups = formData.group && !filteredGroups.includes(formData.group)
     ? [...filteredGroups, formData.group]
     : filteredGroups;
-  $: isSQLiteDatabase = assetType === 'database' && formData.dbType === 'sqlite';
+  $: localDatabase = assetType === 'database' && isFileDatabase(formData.dbType);
   $: isNativeDatabase = assetType === 'database' && isNativeDatabaseType(formData.dbType);
   $: supportsAuthNone = assetType === 'database' && databaseTypeSupportsAuthNone(formData.dbType);
-  $: requiresDatabaseUsername = !isSQLiteDatabase && authType !== 'none' && (!isNativeDatabase || databaseTypeRequiresUsername(formData.dbType));
-  $: requiresDatabasePassword = !isSQLiteDatabase && authType !== 'none' && (
+  $: allowBlankPassword = assetType === 'database' && !!product && !localDatabase;
+  $: requiresDatabaseUsername = !localDatabase && (authType !== 'none' || allowBlankPassword) && (!isNativeDatabase || databaseTypeRequiresUsername(formData.dbType));
+  $: requiresDatabasePassword = !localDatabase && authType !== 'none' && (
     assetType !== 'database' || databaseTypeRequiresPassword(formData.dbType)
   );
-  $: showDatabasePasswordFields = authType === 'password' && !isSQLiteDatabase;
+  $: showDatabasePasswordFields = authType === 'password' && !localDatabase && assetType !== 'tunnel';
   $: isDocker = assetType === 'docker';
-  $: showHostPortFields = !isSQLiteDatabase && (!isDocker || dockerTransport === 'tcp');
-  $: showDatabaseUsernameField = !isSQLiteDatabase && (
+  $: isTunnel = assetType === 'tunnel';
+  $: showHostPortFields = !isTunnel && !localDatabase && (!isDocker || dockerTransport === 'tcp');
+  $: showDatabaseUsernameFieldForForm = showDatabaseUsernameField && assetType !== 'tunnel';
+  $: showDatabaseUsernameField = !localDatabase && (
     (assetType === 'ssh' && authType === 'password')
-    || (assetType === 'database' && authType !== 'none' && (requiresDatabaseUsername || supportsAuthNone))
+    || (assetType === 'database' && (authType !== 'none' || allowBlankPassword) && (requiresDatabaseUsername || supportsAuthNone))
   );
-  $: selectedJDBCDriver = jdbcDrivers.find(driver => driver.id === formData.dbType);
+  $: selectedJDBCDriver = jdbcDrivers.find(driver => driver.id === jdbcDriverId(formData.dbType));
   $: jdbcProfiles = selectedJDBCDriver?.profiles || [];
   $: selectedJDBCProfile =
     jdbcProfiles.find(profile => profile.id === formData.driverProfileID) ||
@@ -220,7 +262,10 @@
         testResult = '当前版本不支持 Docker 连接测试';
         return;
       }
-    } else if (!isSQLiteDatabase && !formData.host) {
+    } else if (localDatabase && !formData.database.trim()) {
+      testResult = '请填写数据库文件路径或 :memory:';
+      return;
+    } else if (!localDatabase && !formData.host) {
       testResult = '请填写主机地址';
       return;
     }
@@ -265,13 +310,13 @@
         const options = jdbcConnectionOptions();
         const testDatabaseConnection = window.wailsBindings.TestDatabaseConnectionWithOptions || window.wailsBindings.TestDatabaseConnection;
         await testDatabaseConnection(
-          isSQLiteDatabase ? '' : formData.host,
-          parseInt(formData.port),
-          isSQLiteDatabase ? '' : formData.username,
-          isSQLiteDatabase ? '' : formData.password,
+          localDatabase ? '' : formData.host,
+          localDatabase ? 0 : parseInt(formData.port),
+          localDatabase ? '' : formData.username,
+          localDatabase || authType === 'none' ? '' : formData.password,
           formData.dbType,
           options.database,
-          options.properties
+          { ...options.properties, driverProfileID: formData.driverProfileID || '' }
         );
       } else {
         const authValue = authType === 'key' ? formData.keyPath : formData.password;
@@ -326,13 +371,13 @@
         alert(dockerError);
         return;
       }
-    } else if (!formData.name || (!isSQLiteDatabase && !formData.host)) {
+    } else if (!formData.name || (!localDatabase && !formData.host)) {
       alert('请填写必填字段（连接名称、主机地址）');
       return;
     }
 
-    if (isSQLiteDatabase && !formData.database) {
-      alert('请填写 SQLite 数据库文件路径或 JDBC URL');
+    if (localDatabase && !formData.database.trim()) {
+      alert('请填写数据库文件路径或 :memory:');
       return;
     }
 
@@ -357,17 +402,62 @@
     }
 
 
+    if (assetType === 'tunnel') {
+      if (!formData.name) {
+        alert('请填写隧道名称');
+        return;
+      }
+      if (!tunnelServerId) {
+        alert('请选择 SSH 服务器');
+        return;
+      }
+      const ruleError = validateTunnelRules(tunnelRules);
+      if (ruleError) {
+        tunnelError = ruleError;
+        alert(ruleError);
+        return;
+      }
+    }
+
     savingConnection = true;
 
     try {
       const isEdit = !!editingAsset?.id;
       const connectionId = isEdit ? editingAsset.id : `conn_${Date.now()}`;
+      if (assetType === 'tunnel') {
+        const tunnelData = {
+          id: connectionId,
+          name: formData.name,
+          host: '',
+          port: 0,
+          user: '',
+          auth_type: 'none',
+          tags: [formData.group || '默认分组'],
+          type: 'tunnel',
+          metadata: {
+            domain: 'tunnel',
+            server_connection_id: tunnelServerId
+          },
+          tunnel_rules: buildTunnelRulesPayload(tunnelRules)
+        };
+        if (isEdit) {
+          await window.wailsBindings.UpdateConnection(tunnelData);
+          onUpdate(tunnelData);
+        } else {
+          await window.wailsBindings.AddConnection(tunnelData);
+          onAdd(tunnelData);
+        }
+        editingAsset = null;
+        isOpen = false;
+        return;
+      }
+
       const connectionData = isDocker ? dockerConnectionConfig(connectionId) : {
         id: connectionId,
         name: formData.name,
-        host: isSQLiteDatabase ? '' : formData.host,
-        port: parseInt(formData.port),
-        user: isSQLiteDatabase ? '' : formData.username,
+        host: localDatabase ? '' : formData.host,
+        port: localDatabase ? 0 : parseInt(formData.port),
+        user: localDatabase ? '' : formData.username,
         auth_type: authType,
         key_path: authType === 'key' ? formData.keyPath : '',
         tags: [formData.group || '默认分组'],
@@ -388,9 +478,9 @@
         await window.wailsBindings.UpdateConnection(connectionData);
 
         // Save password if checkbox is checked
-        if (authType === 'password' && formData.password && formData.savePassword) {
+        if (!localDatabase && authType === 'password' && formData.password && formData.savePassword) {
           await window.wailsBindings.SavePassword(connectionData.id, formData.password);
-        } else if (authType === 'none' || (authType === 'password' && !formData.savePassword)) {
+        } else if (localDatabase || authType === 'none' || (authType === 'password' && !formData.savePassword)) {
           // 无认证或未勾选保存时清理已存密码
           await window.wailsBindings.DeletePassword(connectionData.id);
         }
@@ -401,7 +491,7 @@
         onAdd(connectionData);
 
         // Save password if checkbox is checked
-        if (authType === 'password' && formData.password && formData.savePassword) {
+        if (!localDatabase && authType === 'password' && formData.password && formData.savePassword) {
           await window.wailsBindings.SavePassword(connectionData.id, formData.password);
         }
       }
@@ -422,6 +512,9 @@
     dockerTransport = 'local';
     dockerSshConnectionId = '';
     dockerExtraMetadata = {};
+    tunnelRules = [newTunnelRule('local')];
+    tunnelServerId = '';
+    tunnelError = '';
     formData = createBlankConnectionFormData();
     testResult = '';
     showPassword = false;
@@ -483,43 +576,6 @@
     appliedCloningAsset = cloningAsset;
   }
 
-  $: if (wasOpen && !isOpen) {
-    resetForm();
-    editingAsset = null;
-    cloningAsset = null;
-    appliedCloningAsset = null;
-  }
-
-  $: if (!wasOpen && isOpen && !cloningAsset) {
-    if (editingAsset) {
-      editingAssetLoaded = false;
-    } else {
-      resetForm();
-    }
-  }
-
-  // 每次点击“新建”都带有新的请求序号，不能依赖弹窗是否刚关闭来判断是否需要清空表单。
-  $: if (shouldResetBlankConnectionForm({
-    isOpen,
-    requestVersion: dialogRequestVersion,
-    appliedRequestVersion: appliedDialogRequestVersion,
-    editingAsset,
-    cloningAsset,
-  })) {
-    resetForm();
-  }
-
-  $: if (isOpen && dialogRequestVersion !== appliedDialogRequestVersion) {
-    appliedDialogRequestVersion = dialogRequestVersion;
-  }
-
-  // 克隆请求可能在弹窗开启后才通过绑定传入，不能只依赖打开瞬间的状态。
-  $: if (shouldApplyClone({ isOpen, cloningAsset, appliedCloningAsset })) {
-    applyCloningAsset();
-  }
-
-  $: wasOpen = isOpen;
-
   $: if (
     isOpen
     && !editingAsset
@@ -557,22 +613,38 @@
     }
   }
 
-  function handleDatabaseTypeChange(event) {
-    const databaseType = event.currentTarget.value;
-	const driver = jdbcDrivers.find(item => item.id === databaseType);
-	formData.driverProfileID = isNativeDatabaseType(databaseType)
+  async function selectDatabaseFile() {
+    try {
+      const path = await window.wailsBindings.SelectDatabaseFile();
+      if (path) formData.database = path;
+      testResult = '';
+    } catch (error) {
+      testResult = error?.message || String(error);
+    }
+  }
+
+  function selectDatabaseType(databaseType) {
+    browsingTypes = false;
+    if (databaseType === formData.dbType) return;
+    if (isFileDatabase(databaseType) || isFileDatabase(formData.dbType)) formData.database = '';
+    if (isFileDatabase(databaseType)) {
+      formData.username = '';
+      formData.password = '';
+      formData.savePassword = false;
+    }
+    formData.dbType = databaseType;
+    const driver = jdbcDrivers.find(item => item.id === jdbcDriverId(databaseType));
+    formData.driverProfileID = isNativeDatabaseType(databaseType)
       ? ''
       : (driver?.profiles?.find(profile => profile.version === driver.recommendedVersion)?.id || driver?.profiles?.[0]?.id || '');
-    if (!editingAsset && assetType === 'database') {
-      formData.port = getDefaultPortFor('database', event.currentTarget.value);
-    }
+    formData.port = getDefaultPortFor('database', databaseType);
     if (databaseTypeSupportsAuthNone(databaseType)) {
       if (!editingAsset) {
         authType = 'none';
       } else if (authType !== 'none' && authType !== 'password') {
         authType = 'none';
       }
-    } else if (authType === 'none') {
+    } else {
       authType = 'password';
     }
     testResult = '';
@@ -585,7 +657,10 @@
   } else if (assetType === 'docker') {
     // Docker 不使用用户名/密码，认证由接入方式（本机 / SSH 连接 / TCP）决定
     authType = 'none';
-  } else if (supportsAuthNone) {
+  } else if (assetType === 'tunnel') {
+    // 隧道复用所选 SSH 服务器的认证信息，自身不需要密码
+    authType = 'none';
+  } else if (supportsAuthNone || allowBlankPassword) {
     if (authType !== 'none' && authType !== 'password') {
       authType = 'none';
     }
@@ -595,6 +670,13 @@
   }
 
   // Load connection data when editing
+  function applyTunnelAsset(asset) {
+    tunnelServerId = asset?.metadata?.server_connection_id || '';
+    tunnelRules = tunnelRulesFromAsset(asset);
+    if (tunnelRules.length === 0) tunnelRules = [newTunnelRule('local')];
+    tunnelError = '';
+  }
+
   async function loadConnectionData() {
     if (!shouldLoadEditConnection({ isOpen, targetId: editingAsset?.id, loaded: editingAssetLoaded })) return;
     const requestedId = editingAsset.id;
@@ -627,11 +709,14 @@
           dockerSshConnectionId = conn.metadata?.ssh_connection_id || '';
           dockerExtraMetadata = parseDockerExtraMetadata(conn.metadata || {});
         }
+        if (assetType === 'tunnel') {
+          applyTunnelAsset(conn);
+        }
         editingAssetLoaded = true; // Mark as loaded
 
         // Load password if saved
         try {
-          const hasPassword = await window.wailsBindings.HasPassword(conn.id);
+          const hasPassword = !isFileDatabase(conn.metadata?.db_type) && conn.auth_type !== 'none' && await window.wailsBindings.HasPassword(conn.id);
           if (hasPassword && shouldApplyEditConnectionResult({ isOpen, requestedId, activeId: editingAsset?.id })) {
             formData.savePassword = true;
             const password = await window.wailsBindings.GetPassword(conn.id);
@@ -652,7 +737,7 @@
     loadConnectionData();
   }
 
-  $: if (isOpen && assetType === 'docker' && dockerTransport === 'ssh' && !sshConnectionsLoaded) {
+  $: if (isOpen && (assetType === 'tunnel' || (assetType === 'docker' && dockerTransport === 'ssh')) && !sshConnectionsLoaded) {
     loadSSHConnections();
   }
 
@@ -753,7 +838,7 @@
     try {
       jdbcDrivers = await window.wailsBindings.ListJDBCDrivers();
 	  if (!formData.driverProfileID) {
-		const driver = jdbcDrivers.find(item => item.id === formData.dbType);
+		const driver = jdbcDrivers.find(item => item.id === jdbcDriverId(formData.dbType));
 		formData.driverProfileID = driver?.profiles?.find(profile => profile.version === driver.recommendedVersion)?.id || driver?.profiles?.[0]?.id || '';
 	  }
       jdbcDriversLoaded = true;
@@ -767,14 +852,18 @@
 <Dialog
    bind:isOpen={isOpen}
    onClose={() => {
-     isOpen = false;
+     if (browsingTypes) browsingTypes = false;
+     else isOpen = false;
    }}
-   title={editingAsset ? "编辑连接" : "添加连接"}
-   size="md"
+   title={browsingTypes ? '选择数据库类型' : editingAsset ? "编辑连接" : "添加连接"}
+   size={browsingTypes ? 'lg' : 'md'}
   >
+   {#if browsingTypes}
+     <DatabaseTypePicker groups={databaseTypeGroups} selected={formData.dbType} drivers={jdbcDrivers} onSelect={selectDatabaseType} onCancel={() => browsingTypes = false} />
+   {:else}
    <div class="mb-4">
     <div class="block text-xs font-medium ops-field-label mb-2">连接类型</div>
-    <div class="grid grid-cols-3 gap-2">
+    <div class="grid grid-cols-4 gap-2">
       <button
         type="button"
         on:click={() => selectAssetType('ssh')}
@@ -798,6 +887,19 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4" />
           </svg>
           <span class="text-xs font-medium">数据库</span>
+        </div>
+      </button>
+
+      <button
+        type="button"
+        on:click={() => selectAssetType('tunnel')}
+        class={choiceClass(assetType === 'tunnel')}
+      >
+        <div class="flex items-center justify-center gap-1">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 9a2 2 0 012-2h2.6a2 2 0 011.6.8l.8 1.2H18a2 2 0 012 2v6a2 2 0 01-2 2H6a2 2 0 01-2-2V9zm5 3.5a1 1 0 102 0 1 1 0 00-2 0zm6 0a1 1 0 102 0 1 1 0 00-2 0zM11 13h3" />
+          </svg>
+          <span class="text-xs font-medium">隧道</span>
         </div>
       </button>
 
@@ -830,6 +932,85 @@
          class={inputClass}
        />
      </div>
+
+     {#if assetType === 'tunnel'}
+       <div>
+         <label class={labelClass} for="tunnel-server">
+           SSH 服务器 <span class="ops-required">*</span>
+         </label>
+         <select id="tunnel-server" bind:value={tunnelServerId} class={inputClass}>
+           <option value="">请选择服务器</option>
+           {#each sshConnections as conn (conn.id)}
+             <option value={conn.id}>{conn.name} · {conn.username || conn.user}@{conn.host}:{conn.port}</option>
+           {/each}
+         </select>
+         {#if sshConnectionsLoaded && sshConnections.length === 0}
+           <p class="mt-1 text-[10px] ops-help">暂无已保存的 SSH 服务器，请先添加 SSH 连接。</p>
+         {/if}
+         <p class="mt-1 text-[10px] ops-help">隧道会自行建立后台 SSH 连接，不需要打开终端。</p>
+       </div>
+       <div>
+         <div class="flex items-center justify-between">
+           <div class={labelClass}>转发规则 <span class="ops-required">*</span></div>
+           <button
+             type="button"
+             class="ops-icon-button px-2 py-1 rounded-md text-[11px]"
+             on:click={() => tunnelRules = [...tunnelRules, newTunnelRule('local')]}
+           >新增规则</button>
+         </div>
+         {#each tunnelRules as rule, index (rule.id)}
+           <div class="mb-2 p-2 rounded-lg border" style="border-color: var(--border-primary);">
+             <div class="flex items-center justify-between mb-1.5">
+               <span class="text-[11px] font-medium">规则 {index + 1}</span>
+               <button
+                 type="button"
+                 class="ops-icon-button px-2 py-0.5 rounded-md text-[11px] disabled:opacity-40"
+                 disabled={tunnelRules.length <= 1}
+                 on:click={() => tunnelRules = tunnelRules.filter((item) => item.id !== rule.id)}
+               >删除</button>
+             </div>
+             <div class="grid grid-cols-3 gap-2 mb-1.5">
+               <div>
+                 <label class="block text-[10px] ops-field-label mb-0.5">类型</label>
+                 <select class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.kind}
+                   on:change={() => { rule.target_host = rule.kind === 'socks5' ? '' : (rule.target_host || '127.0.0.1'); }}>
+                   {#each TUNNEL_RULE_KINDS as kind (kind.id)}
+                     <option value={kind.id}>{kind.label}</option>
+                   {/each}
+                 </select>
+               </div>
+               <div class="col-span-2">
+                 <label class="block text-[10px] ops-field-label mb-0.5">规则名称</label>
+                 <input type="text" class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.name} placeholder="例如：数据库" />
+               </div>
+             </div>
+             <div class="grid grid-cols-2 gap-2">
+               <div>
+                 <label class="block text-[10px] ops-field-label mb-0.5">{rule.kind === 'remote' ? '远端监听地址' : '本地监听地址'}</label>
+                 <input type="text" class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.listen_host} placeholder="127.0.0.1" />
+               </div>
+               <div>
+                 <label class="block text-[10px] ops-field-label mb-0.5">{rule.kind === 'remote' ? '远端端口' : '本地端口'}</label>
+                 <input type="number" min="1" max="65535" class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.listen_port} placeholder="13306" />
+               </div>
+               {#if ruleNeedsTarget(rule.kind)}
+                 <div>
+                   <label class="block text-[10px] ops-field-label mb-0.5">{rule.kind === 'remote' ? '本机目标地址' : '服务器可访问的目标'}</label>
+                   <input type="text" class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.target_host} placeholder="127.0.0.1" />
+                 </div>
+                 <div>
+                   <label class="block text-[10px] ops-field-label mb-0.5">目标端口</label>
+                   <input type="number" min="1" max="65535" class="w-full px-2 py-1 ops-input border rounded-md text-xs" bind:value={rule.target_port} placeholder="3306" />
+                 </div>
+               {:else}
+                 <p class="col-span-2 text-[10px] ops-help">SOCKS5 由客户端在连接时指定目标，无需填写目标地址。</p>
+               {/if}
+             </div>
+           </div>
+         {/each}
+         {#if tunnelError}<p class="mt-1 text-[11px]" role="alert" style="color: var(--danger, #ef4444);">{tunnelError}</p>{/if}
+       </div>
+     {/if}
 
      {#if assetType === 'docker'}
        <div>
@@ -990,10 +1171,11 @@
          <label class={labelClass} for="database-type">
            数据库类型 <span class="ops-required">*</span>
          </label>
+        <div class="flex gap-2">
         <select
           id="database-type"
-          bind:value={formData.dbType}
-          on:change={handleDatabaseTypeChange}
+          value={formData.dbType}
+          on:change={event => selectDatabaseType(event.currentTarget.value)}
           class={inputClass}
         >
           {#each databaseTypeGroups as group}
@@ -1004,8 +1186,13 @@
             </optgroup>
           {/each}
          </select>
+         <button type="button" class="shrink-0 px-3 ops-soft-button rounded-md text-xs" on:click={() => browsingTypes = true}>浏览类型</button>
+         </div>
+         {#if product?.driver || product?.note}
+           <p class="mt-1 text-xs ops-help">{product.driver ? '复用 ' + (product.driver === 'mysql' ? 'MySQL' : 'PostgreSQL') + ' 驱动。' : ''}{product.note || ''}</p>
+         {/if}
        </div>
-	   {#if selectedJDBCProfileMissing}
+       {#if selectedJDBCProfileMissing}
          <div class="p-2 rounded-md text-xs ops-status-error">
            请先在全局设置中安装 {selectedJDBCDriver.name} {selectedJDBCProfile.version} JDBC 驱动。
          </div>
@@ -1053,7 +1240,19 @@
        </div>
      {/if}
 
-     {#if supportsAuthNone}
+     {#if allowBlankPassword}
+       <label class="flex items-center gap-2 text-xs ops-field-label">
+         <input type="checkbox" class="accent-control" checked={authType === 'none'} on:change={event => {
+           authType = event.currentTarget.checked ? 'none' : 'password';
+           if (authType === 'none') {
+             formData.password = '';
+             formData.savePassword = false;
+           }
+           testResult = '';
+         }} />
+         使用空密码连接
+       </label>
+     {:else if supportsAuthNone}
        <div>
          <div class={labelClass}>认证方式</div>
          <div class="flex gap-2">
@@ -1076,7 +1275,7 @@
        </div>
      {/if}
 
-      {#if showDatabaseUsernameField}
+      {#if showDatabaseUsernameFieldForForm}
         <div>
           <label class={labelClass} for="connection-username">
             用户名 {#if requiresDatabaseUsername}<span class="ops-required">*</span>{/if}
@@ -1146,15 +1345,23 @@
       {#if assetType === 'database'}
        <div>
          <label class={labelClass} for="database-name">
-           {isSQLiteDatabase ? '数据库文件或 JDBC URL' : isOracleDatabase ? '服务名 / SID' : '数据库名'}
+           {localDatabase ? '数据库文件或 JDBC URL' : isOracleDatabase ? '服务名 / SID' : '数据库名'}
          </label>
+         <div class="flex gap-2">
          <input
            type="text"
            id="database-name"
            bind:value={formData.database}
-           placeholder={isSQLiteDatabase ? '例如：/data/app.db 或 jdbc:sqlite:/data/app.db' : isOracleDatabase ? '例如：ORCL 或 pdb1' : '例如：production_db'}
+           placeholder={localDatabase ? '文件路径或 :memory:' : isOracleDatabase ? '例如：ORCL 或 pdb1' : product?.database || '例如：production_db'}
            class={inputClass}
          />
+         {#if localDatabase}
+           <button type="button" class="shrink-0 px-3 ops-soft-button rounded-md text-xs" on:click={selectDatabaseFile}>选择文件</button>
+         {/if}
+         </div>
+         {#if localDatabase}
+           <p class="mt-1 text-xs ops-help">测试或连接时可能创建文件。使用 :memory: 时断开即清空。</p>
+         {/if}
        </div>
 
        {#if isOracleDatabase}
@@ -1244,4 +1451,5 @@
         </button>
      </div>
    </form>
+   {/if}
 </Dialog>

@@ -86,3 +86,9 @@ test('buildInsertStatements 为多行生成 INSERT', () => {
     ]
   );
 });
+
+test('查询结果缺少部分组合主键时拒绝生成更新和删除语句', () => {
+  const input = { databaseType: 'mysql', table: 't', columns: ['id', 'name'], row: [1, 'a'], primaryKeys: ['tenant_id', 'id'], changes: { name: 'b' } };
+  assert.equal(buildUpdateSQL(input), '');
+  assert.equal(buildDeleteSQL(input), '');
+});

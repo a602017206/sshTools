@@ -44,9 +44,6 @@
   let appVersion = '';
 
   let expandedDatabaseAssets = new Set();
-  let expandedDatabaseNames = {};
-  let databaseLists = {};
-  let tableLists = {};
   let pendingExpandAssetId = null;
   let showDbContextMenu = false;
   let dbContextMenuAsset = null;
@@ -186,13 +183,6 @@
 
       expandedDatabaseAssets.delete(asset.id);
       expandedDatabaseAssets = new Set(expandedDatabaseAssets);
-      delete databaseLists[asset.id];
-      Object.keys(tableLists).forEach(key => {
-        if (key.startsWith(`${asset.id}:`)) {
-          delete tableLists[key];
-        }
-      });
-      expandedDatabaseNames = { ...expandedDatabaseNames, [asset.id]: new Set() };
     } catch (error) {
       showError('断开失败', error.message || '断开数据库失败');
     }
@@ -222,6 +212,8 @@
     }
 
     if (!asset.dbConnected) {
+      expandedDatabaseAssets.delete(asset.id);
+      expandedDatabaseAssets = new Set(expandedDatabaseAssets);
       pendingExpandAssetId = asset.id;
       dispatchDatabaseConnect(asset, false);
       return;
@@ -231,112 +223,8 @@
       expandedDatabaseAssets.delete(asset.id);
     } else {
       expandedDatabaseAssets.add(asset.id);
-      loadDatabases(asset, false);
     }
     expandedDatabaseAssets = new Set(expandedDatabaseAssets);
-  }
-
-  async function loadDatabases(asset, force) {
-    if (!window.wailsBindings || !asset.dbSessionId) return;
-
-    if (!force && databaseLists[asset.id]?.items) return;
-
-    databaseLists = {
-      ...databaseLists,
-      [asset.id]: {
-        items: databaseLists[asset.id]?.items || [],
-        loading: true,
-        error: ''
-      }
-    };
-
-    try {
-      const { ListDatabases } = window.wailsBindings;
-      if (typeof ListDatabases !== 'function') {
-        throw new Error('数据库列表接口不可用');
-      }
-      const result = await ListDatabases(asset.dbSessionId);
-      databaseLists = {
-        ...databaseLists,
-        [asset.id]: {
-          items: (result || []).slice().sort(),
-          loading: false,
-          error: ''
-        }
-      };
-    } catch (error) {
-      databaseLists = {
-        ...databaseLists,
-        [asset.id]: {
-          items: databaseLists[asset.id]?.items || [],
-          loading: false,
-          error: error.message || '加载失败'
-        }
-      };
-    }
-  }
-
-  function toggleDatabaseName(asset, databaseName) {
-    if (!expandedDatabaseNames[asset.id]) {
-      expandedDatabaseNames = { ...expandedDatabaseNames, [asset.id]: new Set() };
-    }
-
-    const current = expandedDatabaseNames[asset.id];
-    if (current.has(databaseName)) {
-      current.delete(databaseName);
-    } else {
-      current.add(databaseName);
-      loadTables(asset, databaseName, false);
-    }
-
-    expandedDatabaseNames = { ...expandedDatabaseNames, [asset.id]: new Set(current) };
-  }
-
-  async function loadTables(asset, databaseName, force) {
-    if (!window.wailsBindings || !asset.dbSessionId) return;
-
-    const key = `${asset.id}:${databaseName}`;
-    if (!force && tableLists[key]?.items) return;
-
-    tableLists = {
-      ...tableLists,
-      [key]: {
-        items: tableLists[key]?.items || [],
-        loading: true,
-        error: ''
-      }
-    };
-
-    try {
-      const { ListDatabaseTablesInDatabase } = window.wailsBindings;
-      if (typeof ListDatabaseTablesInDatabase !== 'function') {
-        throw new Error('表列表接口不可用');
-      }
-      const result = await ListDatabaseTablesInDatabase(asset.dbSessionId, databaseName);
-      tableLists = {
-        ...tableLists,
-        [key]: {
-          items: (result || []).slice().sort(),
-          loading: false,
-          error: ''
-        }
-      };
-    } catch (error) {
-      tableLists = {
-        ...tableLists,
-        [key]: {
-          items: tableLists[key]?.items || [],
-          loading: false,
-          error: error.message || '加载失败'
-        }
-      };
-    }
-  }
-
-  function handleTableSelect(asset, databaseName, tableName) {
-    window.dispatchEvent(new CustomEvent('database:table-select', {
-      detail: { sessionId: asset.dbSessionId, databaseName, tableName }
-    }));
   }
 
   function openExportSelection(mode, event) {
@@ -585,10 +473,10 @@
   $: filteredAssets = filterAssetsByDomain($assetsStore, activeDomain).filter(asset => {
     const searchLower = searchTerm.toLowerCase();
     return (
-      asset.name.toLowerCase().includes(searchLower) ||
-      asset.host.toLowerCase().includes(searchLower) ||
-      asset.group.toLowerCase().includes(searchLower) ||
-      asset.username.toLowerCase().includes(searchLower)
+      (asset.name || '').toLowerCase().includes(searchLower) ||
+      (asset.host || '').toLowerCase().includes(searchLower) ||
+      (asset.group || '').toLowerCase().includes(searchLower) ||
+      (asset.username || '').toLowerCase().includes(searchLower)
     );
   });
 
@@ -796,9 +684,11 @@
             class:is-active={asset.id === activeAssetId}
             role="button"
             tabindex="0"
-            title={asset.type === 'database'
-              ? `${databaseTypeLabel(resolveDatabaseType(asset))} · ${asset.username}@${asset.host}:${asset.port}`
-              : `${asset.username}@${asset.host}:${asset.port}`}
+            title={asset.type === 'tunnel'
+              ? `SSH 隧道 · ${asset.tunnel_rules?.length || 0} 条规则`
+              : asset.type === 'database'
+                ? `${databaseTypeLabel(resolveDatabaseType(asset))} · ${asset.username}@${asset.host}:${asset.port}`
+                : `${asset.username}@${asset.host}:${asset.port}`}
             on:keydown={(event) => {
               if (shouldConnectAsset(event)) {
                 event.preventDefault();
@@ -839,6 +729,8 @@
                 <DatabaseTypeIcon databaseType={resolveDatabaseType(asset)} size={16} />
               {:else if asset.type === 'docker'}
                 <DatabaseTypeIcon kind="docker" size={16} />
+              {:else if asset.type === 'tunnel'}
+                <DatabaseTypeIcon kind="tunnel" size={16} />
               {:else}
                 <DatabaseTypeIcon kind="ssh" size={16} />
               {/if}
@@ -872,7 +764,7 @@
             </div>
           </div>
 
-          {#if assetSupportsJdbcSidebar(asset) && expandedDatabaseAssets.has(asset.id)}
+          {#if asset.dbConnected && assetSupportsJdbcSidebar(asset) && expandedDatabaseAssets.has(asset.id)}
             <div class="ops-asset-subtree mb-2 rounded-md border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/60 p-1" on:click|stopPropagation>
               <DatabaseSidebarTree {asset} />
             </div>
@@ -1019,7 +911,7 @@
                 />
                 <span class="truncate">{asset.name}</span>
                 <span class="text-xs text-gray-400 dark:text-gray-500 truncate">
-                  {asset.username}@{asset.host}
+                  {asset.type === 'tunnel' ? `${asset.tunnel_rules?.length || 0} 条规则` : `${asset.username}@{asset.host}`}
                 </span>
               </label>
             {/each}

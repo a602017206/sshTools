@@ -1,3 +1,5 @@
+import { isFileDatabase } from './jdbcProducts.js';
+
 const nativeTypes = {
   redis: { port: '6379', resourceLabel: '键', requiresUsername: false },
   mongodb: { port: '27017', resourceLabel: '集合' },
@@ -30,12 +32,12 @@ export function databaseTypeConfig(databaseType) {
 }
 
 export function databaseTypeRequiresUsername(databaseType) {
-  return databaseTypeConfig(databaseType)?.requiresUsername !== false;
+  return !isFileDatabase(databaseType) && databaseTypeConfig(databaseType)?.requiresUsername !== false;
 }
 
 /** 密码是否为连接必填；Kafka 等无认证场景为 false。 */
 export function databaseTypeRequiresPassword(databaseType) {
-  return databaseTypeConfig(databaseType)?.requiresPassword !== false;
+  return !isFileDatabase(databaseType) && databaseTypeConfig(databaseType)?.requiresPassword !== false;
 }
 
 /** 是否支持「认证=无」（参考 DataGrip Kafka Authentication: None）。 */

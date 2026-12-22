@@ -340,7 +340,7 @@ func (c *elasticsearchGoClient) fetchClusterHealth(ctx context.Context) (map[str
 }
 
 func (c *elasticsearchGoClient) fetchClusterNodes(ctx context.Context) ([]map[string]string, error) {
-	response, err := c.perform(ctx, http.MethodGet, "/_cat/nodes?format=json&h=name,ip,node.role,master,heap.percent,ram.percent,cpu,load_1m,node.total,version", nil)
+	response, err := c.perform(ctx, http.MethodGet, "/_cat/nodes?format=json&h=name,ip,node.role,master,heap.percent,ram.percent,cpu,load_1m,disk.avail,version", nil)
 	if err != nil {
 		return nil, err
 	}

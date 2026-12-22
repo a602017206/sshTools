@@ -216,6 +216,30 @@ export namespace config {
 	        this.description = source["description"];
 	    }
 	}
+	export class TunnelRule {
+	    id: string;
+	    kind: string;
+	    name: string;
+	    listen_host: string;
+	    listen_port: number;
+	    target_host?: string;
+	    target_port?: number;
+
+	    static createFrom(source: any = {}) {
+	        return new TunnelRule(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.kind = source["kind"];
+	        this.name = source["name"];
+	        this.listen_host = source["listen_host"];
+	        this.listen_port = source["listen_port"];
+	        this.target_host = source["target_host"];
+	        this.target_port = source["target_port"];
+	    }
+	}
 	export class ConnectionConfig {
 	    id: string;
 	    name: string;
@@ -227,6 +251,7 @@ export namespace config {
 	    tags?: string[];
 	    metadata?: Record<string, string>;
 	    type?: string;
+	    tunnel_rules?: TunnelRule[];
 	
 	    static createFrom(source: any = {}) {
 	        return new ConnectionConfig(source);
@@ -244,7 +269,26 @@ export namespace config {
 	        this.tags = source["tags"];
 	        this.metadata = source["metadata"];
 	        this.type = source["type"];
+	        this.tunnel_rules = this.convertValues(source["tunnel_rules"], TunnelRule);
 	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 	
 	
@@ -833,6 +877,7 @@ export namespace service {
 	    }
 	}
 	export class DriverView {
+	    category: string;
 	    id: string;
 	    name: string;
 	    recommendedVersion: string;
@@ -845,6 +890,7 @@ export namespace service {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.category = source["category"];
 	        this.id = source["id"];
 	        this.name = source["name"];
 	        this.recommendedVersion = source["recommendedVersion"];
@@ -1438,6 +1484,83 @@ export namespace ssh {
 	        this.status = source["status"];
 	        this.error = source["error"];
 	    }
+	}
+
+}
+
+export namespace tunnel {
+
+	export class RuleStatus {
+	    rule: config.TunnelRule;
+	    running: boolean;
+	    error?: string;
+
+	    static createFrom(source: any = {}) {
+	        return new RuleStatus(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.rule = this.convertValues(source["rule"], config.TunnelRule);
+	        this.running = source["running"];
+	        this.error = source["error"];
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class TunnelState {
+	    id: string;
+	    running: boolean;
+	    error?: string;
+	    connected: boolean;
+	    rules: RuleStatus[];
+
+	    static createFrom(source: any = {}) {
+	        return new TunnelState(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.running = source["running"];
+	        this.error = source["error"];
+	        this.connected = source["connected"];
+	        this.rules = this.convertValues(source["rules"], RuleStatus);
+	    }
+
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }

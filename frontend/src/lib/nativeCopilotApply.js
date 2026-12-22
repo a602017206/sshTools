@@ -1,4 +1,10 @@
-import { parseNativeMutationArtifact, parseNativeResourceContent } from './nativeDatabaseOperations.js';
+import { stringify } from 'lossless-json';
+import { parsePreciseJSON, parseNativeMutationArtifact, parseNativeResourceContent } from './nativeDatabaseOperations.js';
+
+function parseSearchArtifact(content) {
+  try { return parsePreciseJSON(content); }
+  catch { return null; }
+}
 
 /** 把 AI artifact 填入 ES Discover / Dev Tools / 文档编辑器。 */
 export function applyNativeArtifactToElasticsearch(artifact, state = {}) {
@@ -17,9 +23,10 @@ export function applyNativeArtifactToElasticsearch(artifact, state = {}) {
       actionMessage: artifact.summary || '已填入变更提案，请确认后执行'
     };
     if (mutation.operation === 'index_document' || mutation.operation === 'update_document') {
-      const payload = parseNativeResourceContent(mutation.payload);
+      const payload = parseSearchArtifact(mutation.payload);
+      if (!payload) return { ...state, errorMessage: '文档提案需要有效的 JSON' };
       next.esDocumentId = payload.id || '';
-      next.esDocumentBody = JSON.stringify(payload.document ?? payload, null, 2);
+      next.esDocumentBody = stringify(payload.document ?? payload, null, 2);
     } else if (mutation.operation === 'create_index') {
       next.showCreateIndex = true;
       next.newIndexName = mutation.name || '';
@@ -28,24 +35,19 @@ export function applyNativeArtifactToElasticsearch(artifact, state = {}) {
     return next;
   }
 
-  const parsed = parseNativeResourceContent(content);
-  if (parsed.method && parsed.path) {
+  const parsed = parseSearchArtifact(content);
+  if (parsed?.method && parsed.path) {
     return {
       ...state,
       activeTab: 'devtools',
       devMethod: String(parsed.method || 'GET').toUpperCase(),
       devPath: String(parsed.path || ''),
-      devBody: parsed.body != null ? JSON.stringify(parsed.body, null, 2) : '',
+      devBody: parsed.body != null ? stringify(parsed.body, null, 2) : '',
       actionMessage: artifact.summary || '已填入 Dev Tools'
     };
   }
 
-  let queryText = content;
-  try {
-    queryText = JSON.stringify(JSON.parse(content), null, 2);
-  } catch {
-    // keep raw
-  }
+  const queryText = parsed ? stringify(parsed, null, 2) : content;
   return {
     ...state,
     activeTab: 'discover',

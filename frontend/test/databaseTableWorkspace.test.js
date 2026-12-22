@@ -24,7 +24,8 @@ test('表数据页面包含数据工作区的核心区域', async () => {
   assert.match(source, /table-workspace__query-strip/);
   assert.match(source, /table-workspace__column-accent/);
   assert.match(source, /table-workspace__inspector/);
-  assert.doesNotMatch(source, /title="新增查询"/);
+  assert.match(source, /新建查询/);
+  assert.match(source, /database:new-query/);
   assert.doesNotMatch(source, /title="设计表"/);
   assert.doesNotMatch(source, /title="新建表"/);
   assert.doesNotMatch(source, /\.table-workspace__tool:disabled \{ opacity: \.5; cursor: wait; \}/);
@@ -34,4 +35,17 @@ test('表数据页面包含数据工作区的核心区域', async () => {
   assert.match(source, /ConfirmDialog/);
   assert.match(source, /删除结果：未匹配到记录/);
   assert.doesNotMatch(source, /confirm\(message\)/);
+});
+
+test('表页与独立查询共用选区执行、当前语句按钮和编辑器快捷键', async () => {
+  const source = await readFile(new URL('../src/components/DatabaseTablePanel.svelte', import.meta.url), 'utf8');
+  const editor = await readFile(new URL('../src/components/QuerySqlEditor.svelte', import.meta.url), 'utf8');
+  assert.ok(source.includes("import('./QuerySqlEditor.svelte')"));
+  assert.ok(!source.includes('<textarea bind:value={query}'));
+  assert.ok(!source.includes('if (tableName) return executeQuery()'));
+  assert.ok(source.includes('sqlEditor.executionScope()'));
+  assert.match(source, /on:click=\{runCurrentStatement\}[^>]*>运行当前语句/);
+  assert.match(source, /runCurrent=\{runCurrentStatement\}/);
+  assert.match(editor, /event.key === 'Enter'.*event.shiftKey \? runCurrent : run/);
+  assert.match(editor, /cursor: head/);
 });

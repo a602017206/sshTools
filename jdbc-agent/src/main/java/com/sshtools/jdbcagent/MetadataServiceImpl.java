@@ -132,6 +132,11 @@ public class MetadataServiceImpl extends QueryServiceImpl {
                         request.getTable(),
                         null)) {
                     while (columns.next()) {
+                        // JDBC getColumns 接受模式，表名或模式名中的下划线可能额外匹配相邻表。
+                        String schema = columns.getString("TABLE_SCHEM");
+                        String table = columns.getString("TABLE_NAME");
+                        if (!sameIdentifier(request.getTable(), table)) continue;
+                        if (!request.getSchema().isBlank() && !sameIdentifier(request.getSchema(), schema)) continue;
                         builder.addColumns(readColumnMetadata(columns, primaryKeys));
                     }
                 }

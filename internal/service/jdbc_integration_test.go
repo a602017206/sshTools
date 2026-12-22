@@ -82,6 +82,15 @@ func TestJDBCAgentH2EndToEnd(t *testing.T) {
 	if len(result.Rows) != 1 || result.Rows[0][1] != "alice" {
 		t.Fatalf("unexpected query result: %+v", result)
 	}
+	for _, want := range []int{1, 0} {
+		update, err := gateway.ExecuteQuery(ctx, "h2-e2e", "update users set name = 'bob' where name = 'alice'")
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if len(update.Columns) != 0 || update.Affected != want {
+			t.Fatalf("expected no columns and %d affected rows, got %+v", want, update)
+		}
+	}
 	tables, err := gateway.ListTables(ctx, "h2-e2e", "")
 	if err != nil {
 		t.Fatalf("list tables failed: %v", err)

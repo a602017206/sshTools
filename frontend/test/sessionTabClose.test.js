@@ -76,6 +76,19 @@ test('Docker 单个会话关闭确认使用 Docker 文案', () => {
   });
 });
 
+test('隧道页签关闭不触发会话确认，并提示转发继续运行', () => {
+  const sessions = [
+    { sessionId: 't1', type: 'tunnel', connected: true },
+    { sessionId: 's1', type: 'ssh', connected: true },
+  ];
+  assert.equal(batchCloseNeedsConfirm(sessions, ['t1']), false);
+  assert.deepEqual(batchCloseConfirmCopy(['t1'], sessions), {
+    title: '关闭隧道页签',
+    message: '关闭页签不会停止隧道，转发会继续运行。',
+  });
+  assert.equal(batchCloseNeedsConfirm(sessions, ['t1', 's1']), true);
+});
+
 test('标签栏提供右键批量关闭菜单', async () => {
   const panel = await readFile(new URL('../src/components/TerminalPanel.svelte', import.meta.url), 'utf8');
   assert.match(panel, /on:contextmenu=\{\(event\) => openTabContextMenu/);

@@ -1,4 +1,5 @@
 <script>
+  import { jdbcProduct } from '../../lib/jdbcProducts.js';
   import { databaseTypeLabel, resolveDatabaseTypeIconKind } from '../../lib/databaseTypeIcon.js';
 
   export let databaseType = '';
@@ -6,17 +7,27 @@
   export let kind = '';
 
   $: icon = kind || resolveDatabaseTypeIconKind(databaseType);
-  $: title = kind === 'ssh' ? 'SSH' : kind === 'docker' ? 'Docker' : databaseTypeLabel(databaseType);
+  $: product = jdbcProduct(icon);
+  $: title = kind === 'ssh' ? 'SSH' : kind === 'docker' ? 'Docker' : kind === 'tunnel' ? 'SSH 隧道' : databaseTypeLabel(databaseType);
 </script>
 
 <span class="database-type-icon" style={`width:${size}px;height:${size}px;`} {title}>
-  {#if icon === 'ssh'}
+  {#if product}
+    <span class="product-badge" style:background={product.color} style:font-size={size * 0.52 + 'px'} aria-hidden="true">{product.badge}</span>
+  {:else if icon === 'ssh'}
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <rect x="3" y="5" width="18" height="12" rx="2" fill="#0f766e"/>
       <rect x="5" y="7" width="8" height="2" rx="1" fill="#99f6e4"/>
       <rect x="5" y="11" width="5" height="2" rx="1" fill="#5eead4"/>
       <circle cx="17" cy="11" r="1.5" fill="#ccfbf1"/>
       <path d="M9 17h6l1.5 2h-9L9 17z" fill="#0f766e"/>
+    </svg>
+  {:else if icon === 'tunnel'}
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="6" width="18" height="12" rx="2" fill="#0f766e"/>
+      <circle cx="8.6" cy="12" r="1.9" fill="#99f6e4"/>
+      <circle cx="15.4" cy="12" r="1.9" fill="#99f6e4"/>
+      <rect x="10" y="11.2" width="4" height="1.6" rx="0.8" fill="#5eead4"/>
     </svg>
   {:else if icon === 'docker'}
     <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -138,6 +149,17 @@
 </span>
 
 <style>
+  .product-badge {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    border-radius: 25%;
+    color: white;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+  }
+
   .database-type-icon {
     display: inline-flex;
     align-items: center;

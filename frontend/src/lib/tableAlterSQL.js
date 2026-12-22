@@ -1,10 +1,11 @@
+import { quoteTextLiteral } from './tableQueryBuilder.js';
 import { typeAcceptsLength } from './columnTypeOptions.js';
 
 function dialectOf(databaseType) {
   const dialect = String(databaseType).toLowerCase();
   if (dialect === 'kingbase' || dialect === 'opengauss') return 'postgresql';
   if (dialect === 'oracle') return 'oracle';
-  return ['mysql', 'postgresql'].includes(dialect) ? dialect : '';
+  return ['mysql', 'postgresql', 'sqlite', 'duckdb'].includes(dialect) ? dialect : '';
 }
 
 function quoteIdentifier(value, dialect) {
@@ -14,7 +15,7 @@ function quoteIdentifier(value, dialect) {
 
 function qualifiedTableName({ databaseType, databaseName = '', schemaName = '', tableName }) {
   const dialect = dialectOf(databaseType);
-  const parts = dialect === 'postgresql' || dialect === 'oracle' ? [schemaName, tableName] : [databaseName, tableName];
+  const parts = dialect !== 'mysql' ? [schemaName, tableName] : [databaseName, tableName];
   return parts.filter(Boolean).map(part => quoteIdentifier(part, dialect)).join('.');
 }
 
@@ -26,6 +27,7 @@ function fieldType(field, dialect) {
   const type = String(field.type || 'VARCHAR').trim().toUpperCase();
   const length = String(field.length || '').trim();
   const skipLength = (dialect === 'postgresql' || dialect === 'oracle') && /^(BIGINT|INT|INTEGER|SMALLINT|TIMESTAMP|DATE|BOOLEAN|TEXT|CLOB|BLOB)$/i.test(type);
+  if (['sqlite', 'duckdb'].includes(dialect) && !['VARCHAR', 'DECIMAL', 'NUMERIC', 'CHAR'].includes(type)) return type;
   if (!length || skipLength) return type;
   return typeAcceptsLength(type) ? `${type}(${length})` : type;
 }
@@ -38,7 +40,7 @@ function defaultClause(field) {
 function fieldDefinition(field, dialect, { includeComment = false } = {}) {
   const name = quoteIdentifier(String(field.name || '').trim(), dialect);
   const notNull = field.nullable ? '' : ' NOT NULL';
-  const comment = dialect === 'mysql' && includeComment ? ` COMMENT ${sqlLiteral(field.comment || '')}` : '';
+  const comment = dialect === 'mysql' && includeComment ? ` COMMENT ${quoteTextLiteral(field.comment || '', dialect)}` : '';
   return `${name} ${fieldType(field, dialect)}${notNull}${defaultClause(field)}${comment}`;
 }
 
@@ -69,7 +71,7 @@ function appendAddedColumn(statements, table, field, dialect) {
   if (dialect === 'oracle') {
     statements.push(`ALTER TABLE ${table} ADD (${fieldDefinition(field, dialect)});`);
   } else {
-    statements.push(`ALTER TABLE ${table} ADD COLUMN ${fieldDefinition(field, dialect)};`);
+    statements.push(`ALTER TABLE ${table} ADD COLUMN ${fieldDefinition(field, dialect, { includeComment: !!field.comment })};`);
   }
   if ((dialect === 'postgresql' || dialect === 'oracle') && String(field.comment || '').trim()) {
     statements.push(`COMMENT ON COLUMN ${table}.${quoteIdentifier(field.name.trim(), dialect)} IS ${sqlLiteral(field.comment)};`);
@@ -79,6 +81,10 @@ function appendAddedColumn(statements, table, field, dialect) {
 function appendMySQLColumnChanges(statements, table, originalName, original, field, dialect) {
   const renamed = originalName !== String(field.name || '').trim();
   if (!renamed && !fieldChanged(original, field)) return;
+  if (original.guarded) {
+    if (renamed) statements.push(`ALTER TABLE ${table} RENAME COLUMN ${quoteIdentifier(originalName, dialect)} TO ${quoteIdentifier(field.name.trim(), dialect)};`);
+    return;
+  }
   const keyword = renamed ? 'CHANGE COLUMN' : 'MODIFY COLUMN';
   const source = renamed ? `${quoteIdentifier(originalName, dialect)} ` : '';
   const commentChanged = String(original.comment || '').trim() !== String(field.comment || '').trim();
@@ -111,21 +117,30 @@ function appendPostgreSQLColumnChanges(statements, table, originalName, original
   if (String(original.comment || '').trim() !== String(field.comment || '').trim()) statements.push(`COMMENT ON COLUMN ${table}.${column} IS ${String(field.comment || '').trim() ? sqlLiteral(field.comment) : 'NULL'};`);
 }
 
-function appendPrimaryKeyChanges(statements, table, tableName, dialect, originalFields, fields) {
+function appendPrimaryKeyChanges(statements, table, dialect, originalFields, fields) {
   const originalPrimary = currentPrimaryNames(originalFields, fields);
   const nextPrimary = fields.filter(field => field.primary && String(field.name || '').trim()).map(field => field.name.trim());
   if (sameNameSet(originalPrimary, nextPrimary)) return;
-  if (dialect === 'mysql' || dialect === 'oracle') {
-    if (originalPrimary.length) statements.push(`ALTER TABLE ${table} DROP PRIMARY KEY;`);
-  } else if (originalPrimary.length) {
-    statements.push(`ALTER TABLE ${table} DROP CONSTRAINT IF EXISTS ${quoteIdentifier(`${tableName}_pkey`, dialect)};`);
+  const clauses = [];
+  if (originalPrimary.length) {
+    if (dialect === 'mysql' || dialect === 'oracle') clauses.push('DROP PRIMARY KEY');
+    else {
+      const constraint = originalFields.find(field => field.primary)?.constraintName;
+      if (!constraint) return;
+      clauses.push('DROP CONSTRAINT ' + quoteIdentifier(constraint, dialect));
+    }
   }
-  if (nextPrimary.length) statements.push(`ALTER TABLE ${table} ADD PRIMARY KEY (${nextPrimary.map(name => quoteIdentifier(name, dialect)).join(', ')});`);
+  if (nextPrimary.length) clauses.push('ADD PRIMARY KEY (' + nextPrimary.map(name => quoteIdentifier(name, dialect)).join(', ') + ')');
+  if (dialect === 'oracle') {
+    for (const clause of clauses) statements.push(`ALTER TABLE ${table} ${clause};`);
+  } else {
+    statements.push(`ALTER TABLE ${table} ${clauses.join(', ')};`);
+  }
 }
 
 export function buildAlterTableStatements({ databaseType, databaseName = '', schemaName = '', tableName, originalFields = [], fields = [] }) {
   const dialect = dialectOf(databaseType);
-  if (!dialect || !String(tableName || '').trim()) return [];
+  if (!dialect || !String(tableName || '').trim() || !fields.length || fields.some(field => !field?.name?.trim())) return [];
 
   const table = qualifiedTableName({ databaseType: dialect, databaseName, schemaName, tableName: tableName.trim() });
   const statements = [];
@@ -141,6 +156,9 @@ export function buildAlterTableStatements({ databaseType, databaseName = '', sch
     }
 
     retainedOriginalNames.add(originalName);
+    if (['sqlite', 'duckdb'].includes(dialect) && originalName !== field.name.trim()) {
+      statements.push(`ALTER TABLE ${table} RENAME COLUMN ${quoteIdentifier(originalName, dialect)} TO ${quoteIdentifier(field.name.trim(), dialect)};`);
+    }
     if (dialect === 'mysql') appendMySQLColumnChanges(statements, table, originalName, original, field, dialect);
     if (dialect === 'postgresql') {
       appendPostgreSQLColumnChanges(statements, table, originalName, original, field, dialect);
@@ -155,7 +173,7 @@ export function buildAlterTableStatements({ databaseType, databaseName = '', sch
     if (originalName && !retainedOriginalNames.has(originalName)) statements.push(`ALTER TABLE ${table} DROP COLUMN ${quoteIdentifier(originalName, dialect)};`);
   }
 
-  appendPrimaryKeyChanges(statements, table, tableName, dialect, originalFields, fields);
+  if (!['sqlite', 'duckdb'].includes(dialect)) appendPrimaryKeyChanges(statements, table, dialect, originalFields, fields);
 
   return statements;
 }

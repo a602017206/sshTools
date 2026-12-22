@@ -130,6 +130,39 @@ func TestDatabaseServiceConnectDatabaseWithProfilePassesDriverProfileID(t *testi
 	}
 }
 
+func TestDatabaseServiceProductOptions(t *testing.T) {
+	for _, tc := range []struct{ kind, requested, want string }{
+		{"duckdb", "jdbc:duckdb:/tmp/订单.db", "/tmp/订单.db"},
+		{"duckdb", ":memory:", ""},
+		{"sqlite", "jdbc:sqlite::memory:", ":memory:"},
+		{"clickhouse", "", "default"},
+		{"cockroachdb", "", "defaultdb"},
+		{"yugabytedb", "", "yugabyte"},
+		{"tidb", "sales", "sales"},
+	} {
+		gateway := &fakeJdbcGateway{}
+		ds := NewDatabaseServiceWithGateway(nil, gateway)
+		props := map[string]string{"driverProfileID": "selected", "key": "value"}
+		if err := ds.TestConnectionWithProperties("host", 123, "username", "password", tc.kind, tc.requested, props); err != nil {
+			t.Fatal(err)
+		}
+		got := gateway.lastConfig
+		if got.Database != tc.want || got.DriverProfileID != "selected" || got.Properties["key"] != "value" || got.Properties["driverProfileID"] != "" || props["driverProfileID"] != "selected" {
+			t.Fatalf("%s option mismatch", tc.kind)
+		}
+		if err := ds.ConnectDatabase("test", "host", 123, "username", "password", tc.kind, tc.requested); err != nil {
+			t.Fatal(err)
+		}
+		got = gateway.lastConfig
+		if got.Database != tc.want {
+			t.Fatalf("%s database %q", tc.kind, got.Database)
+		}
+		if (tc.kind == "duckdb" || tc.kind == "sqlite") && (got.Host != "" || got.Port != 0 || got.User != "" || got.Password != "") {
+			t.Fatalf("%s forwarded credentials", tc.kind)
+		}
+	}
+}
+
 func TestDatabaseServiceTestConnectionUsesGateway(t *testing.T) {
 	gateway := &fakeJdbcGateway{}
 	ds := NewDatabaseServiceWithGateway(nil, gateway)

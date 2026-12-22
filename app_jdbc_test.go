@@ -63,6 +63,32 @@ func TestBuildJDBCServicesUsesConfiguredDriverProfile(t *testing.T) {
 	}
 }
 
+func TestJDBCCompatibleProductsUseSharedProfile(t *testing.T) {
+	client := &profileRecordingJdbcClient{}
+	bundle, err := buildJDBCServices(t.TempDir(), []byte("agent"), jdbcServiceDependencies{
+		starter: &activationAgentStarter{}, dialer: profileRecordingDialer{client: client},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for kind, driver := range map[string]string{"tidb": "mysql", "oceanbase": "mysql", "doris": "mysql", "starrocks": "mysql", "cockroachdb": "postgresql", "yugabytedb": "postgresql", "mariadb": "mariadb", "duckdb": "duckdb", "clickhouse": "clickhouse"} {
+		_, profile, err := bundle.catalog.GetRecommendedProfile(driver)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bundle.gateway.ConnectDatabase(context.Background(), kind, config.DatabaseConfig{DBType: kind, DriverProfileID: profile.ID}); err != nil {
+			t.Fatal(err)
+		}
+		got := client.openRequest.GetProfile()
+		if got.GetId() != profile.ID || len(got.GetJarPaths()) == 0 || got.GetJarPaths()[0] != filepath.Join(bundle.paths.DriversDir, driver, profile.Version, "jars", profile.Jars[0].Name) {
+			t.Fatalf("%s profile %+v", kind, got)
+		}
+		if !isJDBCDriverProfileInUse(driver, *profile, kind, "", bundle.catalog) || !isJDBCDriverProfileInUse(driver, *profile, kind, profile.ID, bundle.catalog) {
+			t.Fatalf("%s failed to protect %s from deletion", kind, profile.ID)
+		}
+	}
+}
+
 func TestRemoveJDBCDriverRejectsSavedConnectionUsingExplicitProfile(t *testing.T) {
 	app, profile := newJDBCDriverRemovalTestApp(t)
 	if err := app.connectionService.AddConnection(config.ConnectionConfig{

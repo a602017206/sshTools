@@ -119,3 +119,10 @@ func TestNormalizeElasticsearchQueryDefaultsAndClampsSize(t *testing.T) {
 		t.Fatalf("clamped size = %v", parsed["size"])
 	}
 }
+
+func TestRedisBatchDeletePreservesKeyWhitespace(t *testing.T) {
+	keys, err := parseRedisDeleteKeysPayload(`{"keys":[" k ","k"," k "]}`, " k")
+	if err != nil || !equalStrings(keys, []string{" k ", "k", " k"}) {
+		t.Fatalf("keys=%q err=%v", keys, err)
+	}
+}

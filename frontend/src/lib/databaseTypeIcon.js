@@ -1,4 +1,7 @@
+import { jdbcProducts } from './jdbcProducts.js';
+
 const DATABASE_TYPE_LABELS = {
+  ...Object.fromEntries(jdbcProducts.map(item => [item.value, item.label])),
   mysql: 'MySQL',
   postgresql: 'PostgreSQL',
   sqlite: 'SQLite',

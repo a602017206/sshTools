@@ -1,9 +1,13 @@
 <script>
   import RedisWorkspace from './workspaces/RedisWorkspace.svelte';
-  import ElasticsearchWorkspace from './workspaces/ElasticsearchWorkspace.svelte';
-  import KafkaWorkspace from './workspaces/KafkaWorkspace.svelte';
   import GenericNativeWorkspace from './workspaces/GenericNativeWorkspace.svelte';
   import { resolveNativeWorkspaceKind } from '../lib/nativeDatabaseWorkspace.js';
+
+  // 消息和搜索工作区按需加载，避免 SSH 启动时同步加载 JSON 编辑器。
+  const editors = {
+    elasticsearch: () => import('./workspaces/ElasticsearchWorkspace.svelte'),
+    kafka: () => import('./workspaces/KafkaWorkspace.svelte')
+  };
 
   export let sessionId = null;
   export let dbConfig = null;
@@ -13,10 +17,16 @@
 
 {#if kind === 'redis'}
   <RedisWorkspace {sessionId} {dbConfig} />
-{:else if kind === 'elasticsearch'}
-  <ElasticsearchWorkspace {sessionId} {dbConfig} />
-{:else if kind === 'kafka'}
-  <KafkaWorkspace {sessionId} {dbConfig} />
+{:else if editors[kind]}
+  {#key sessionId}
+    {#await editors[kind]()}
+      <div class="p-4 text-sm" role="status">正在打开工作区…</div>
+    {:then workspace}
+      <svelte:component this={workspace.default} {sessionId} {dbConfig} />
+    {:catch error}
+      <div class="p-4 text-sm" role="alert">工作区加载失败 · {error.message}</div>
+    {/await}
+  {/key}
 {:else}
   <GenericNativeWorkspace {sessionId} {dbConfig} />
 {/if}

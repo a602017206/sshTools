@@ -114,6 +114,14 @@ func (c *Client) Dial(network, addr string) (net.Conn, error) {
 	return c.client.Dial(network, addr)
 }
 
+// Listen asks the remote server to listen on addr (remote port forwarding).
+func (c *Client) Listen(network, addr string) (net.Listener, error) {
+	if c.client == nil {
+		return nil, fmt.Errorf("ssh client not connected")
+	}
+	return c.client.Listen(network, addr)
+}
+
 // CombinedOutput runs cmd in a new session on the remote host and returns
 // its combined stdout and stderr. It does not allocate a PTY.
 func (c *Client) CombinedOutput(cmd string) ([]byte, error) {

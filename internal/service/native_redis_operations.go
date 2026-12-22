@@ -96,13 +96,12 @@ func parseRedisDeleteKeysPayload(payload, fallbackName string) ([]string, error)
 		}
 		keys = append(keys, parsed.Keys...)
 	}
-	if name := strings.TrimSpace(fallbackName); name != "" {
-		keys = append(keys, name)
+	if fallbackName != "" {
+		keys = append(keys, fallbackName)
 	}
 	unique := make([]string, 0, len(keys))
 	seen := map[string]struct{}{}
 	for _, key := range keys {
-		key = strings.TrimSpace(key)
 		if key == "" {
 			continue
 		}

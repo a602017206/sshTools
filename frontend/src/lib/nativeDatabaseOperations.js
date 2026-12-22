@@ -1,3 +1,5 @@
+import { parse, stringify, LosslessNumber } from 'lossless-json';
+
 export const NATIVE_DB_OPERATIONS = {
   REDIS_SET: 'set',
   REDIS_SAVE: 'save',
@@ -79,7 +81,7 @@ export function buildRedisSavePayload(state, ttlInput) {
 }
 
 export function buildRedisDeleteKeysPayload(keys) {
-  return JSON.stringify({ keys: (keys || []).map((key) => String(key || '').trim()).filter(Boolean) });
+  return JSON.stringify({ keys: (keys || []).map((key) => String(key ?? '')).filter(Boolean) });
 }
 
 export function buildRedisCLIQuery(command, { readOnly = false } = {}) {
@@ -90,6 +92,14 @@ export function buildRedisCLIQuery(command, { readOnly = false } = {}) {
   });
 }
 
+// 分页和统计值仍可做普通数字运算，长整数与小数保留原始记法直到回写。
+export function parsePreciseJSON(text) {
+  return parse(text, null, token => {
+    const value = Number(token);
+    return Number.isSafeInteger(value) && String(value) === token ? value : new LosslessNumber(token);
+  });
+}
+
 export function buildElasticsearchDevToolsQuery(method, path, body) {
   const payload = {
     method: String(method || 'GET').toUpperCase(),
@@ -97,17 +107,42 @@ export function buildElasticsearchDevToolsQuery(method, path, body) {
   };
   if (body != null && String(body).trim() !== '') {
     const text = String(body).trim();
-    payload.body = text.startsWith('{') || text.startsWith('[') ? JSON.parse(text) : text;
+    payload.body = parsePreciseJSON(text);
   }
-  return JSON.stringify(payload);
+  return stringify(payload);
 }
 
-export function buildElasticsearchPagedQuery(baseQuery, from, size) {
-  const parsed = parseNativeResourceContent(baseQuery || defaultElasticsearchQuery());
-  parsed.from = Math.max(0, Number(from) || 0);
-  parsed.size = Math.max(1, Number(size) || 20);
-  if (!parsed.query) parsed.query = { match_all: {} };
-  return JSON.stringify(parsed, null, 2);
+export const ES_MAX_FROM = 400;
+
+export function prepareElasticsearchPage(baseQuery, from, size, time = null) {
+  const parsed = parsePreciseJSON(baseQuery);
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object' || parsed instanceof LosslessNumber ||
+    Object.keys(parsed).some(key => key.toLowerCase() === 'path')) {
+    throw new Error('请输入查询 DSL 对象，HTTP 请求请使用 Dev Tools');
+  }
+  if (!Number.isInteger(from) || from < 0 || from > ES_MAX_FROM || !Number.isInteger(size) || size < 1 || size > 100) {
+    throw new Error('起始位置需为 0 至 400，每页 1 至 100 条');
+  }
+  parsed.from = from;
+  parsed.size = size;
+  if (time?.range) {
+    const field = time.field.trim();
+    if (!field) throw new Error('请输入时间字段名');
+    const filter = { range: { [field]: { gte: 'now-' + time.range, lte: 'now' } } };
+    parsed.query = { bool: { must: [parsed.query || { match_all: {} }], filter: [filter] } };
+  }
+  return parsed;
+}
+
+export function buildElasticsearchPagedQuery(baseQuery, from, size, time = null) {
+  return stringify(prepareElasticsearchPage(baseQuery, from, size, time), null, 2);
+}
+
+export function canPageElasticsearch(result, from, size) {
+  if (!result || size <= 0 || from + size > ES_MAX_FROM || result.hits?.length !== size) return false;
+  const total = result.total;
+  const exact = typeof total === 'number' ? total : total?.relation === 'eq' ? total.value : null;
+  return exact == null || from + size < exact;
 }
 
 export function redisInspectorState(content) {
@@ -131,7 +166,7 @@ export function canSaveRedisEditor(state) {
 export function buildElasticsearchDocumentPayload(id, document, operation = NATIVE_DB_OPERATIONS.ES_INDEX) {
   let parsedDocument = document;
   if (typeof document === 'string') {
-    parsedDocument = JSON.parse(document);
+    parsedDocument = parsePreciseJSON(document);
   }
   const payload = { document: parsedDocument };
   if (id) {
@@ -140,7 +175,7 @@ export function buildElasticsearchDocumentPayload(id, document, operation = NATI
   if (operation === NATIVE_DB_OPERATIONS.ES_DELETE) {
     return JSON.stringify({ id });
   }
-  return JSON.stringify(payload);
+  return stringify(payload);
 }
 
 export function parseNativeResourceContent(content) {
@@ -152,10 +187,10 @@ export function parseNativeResourceContent(content) {
 }
 
 export function parseElasticsearchQueryHits(content) {
-  const parsed = parseNativeResourceContent(content);
+  const parsed = typeof content === 'string' ? parsePreciseJSON(content) : content;
   const hits = Array.isArray(parsed.hits) ? parsed.hits : [];
   return hits.map((hit) => {
-    const source = typeof hit === 'string' ? parseNativeResourceContent(hit) : hit;
+    const source = typeof hit === 'string' ? parsePreciseJSON(hit) : hit;
     const id = source?._id || source?.id || '';
     const document = source?._source ?? source?.document ?? source;
     return { id, raw: source, document };
@@ -229,11 +264,13 @@ export function buildNativeMutationArtifact(operation, parent, name, payload, su
 }
 
 export function parseNativeMutationArtifact(content) {
-  const parsed = parseNativeResourceContent(content);
+  let parsed;
+  try { parsed = parsePreciseJSON(content) || {}; }
+  catch { parsed = {}; }
   return {
     operation: String(parsed.operation || '').trim(),
     parent: String(parsed.parent || ''),
     name: String(parsed.name || ''),
-    payload: typeof parsed.payload === 'string' ? parsed.payload : JSON.stringify(parsed.payload || {})
+    payload: typeof parsed.payload === 'string' ? parsed.payload : stringify(parsed.payload || {})
   };
 }
