@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	redisScanPageSize = 200
-	redisScanKeyLimit = 1000
-	redisPreviewLimit = 4096
+	redisScanPageSize     = 200
+	redisScanKeyLimit     = 1000
+	redisPreviewLimit     = 4096
 	redisBatchDeleteLimit = 100
 )
 
@@ -24,9 +24,14 @@ type RedisNativeClient interface {
 	Ping(context.Context) error
 	Keyspace(context.Context) (map[int]int, error)
 	Scan(context.Context, uint64, string, int, int64) ([]string, uint64, error)
+	KeyTypes(context.Context, []string) map[string]string
+	StreamQuery(context.Context, string, redisQueryEnvelope) (NativeQueryResult, error)
+	ChangeStream(context.Context, string, string) (NativeMutationResult, error)
+	CollectionPage(context.Context, string, redisQueryEnvelope) (NativeQueryResult, error)
+	ChangeCollection(context.Context, string, string) (NativeMutationResult, error)
 	DescribeKey(context.Context, string) (NativeResourceDetails, error)
 	SetKey(context.Context, string, string) (NativeMutationResult, error)
-	SaveKeyValue(context.Context, string, string) (NativeMutationResult, error)
+	SaveKeyValue(ctx context.Context, name, payload string, createOnly bool) (NativeMutationResult, error)
 	DeleteKey(context.Context, string) (NativeMutationResult, error)
 	DeleteKeys(context.Context, []string) (NativeMutationResult, error)
 	DoCommand(context.Context, []any) (NativeQueryResult, error)
@@ -139,12 +144,23 @@ func (s *redisNativeSession) ListSecondaryResources(ctx context.Context, parent 
 			break
 		}
 	}
+	return redisKeyResources(ctx, client, keys), nil
+}
+
+func redisKeyResources(ctx context.Context, client RedisNativeClient, keys []string) []NativeResource {
+	if len(keys) == 0 {
+		return []NativeResource{}
+	}
 	sort.Strings(keys)
+	types := client.KeyTypes(ctx, keys)
 	resources := make([]NativeResource, 0, len(keys))
 	for _, key := range keys {
-		resources = append(resources, NativeResource{Kind: NativeResourceKindKey, Name: key})
+		kind := redisKeyType(types[key])
+		if kind != "none" {
+			resources = append(resources, NativeResource{Kind: NativeResourceKindKey, Name: key, KeyType: kind})
+		}
 	}
-	return resources, nil
+	return resources
 }
 
 func (s *redisNativeSession) ListSecondaryResourcesPage(ctx context.Context, parent, pattern, cursor string, limit int) (NativeResourcePage, error) {
@@ -165,11 +181,7 @@ func (s *redisNativeSession) ListSecondaryResourcesPage(ctx context.Context, par
 	if scanErr != nil {
 		return NativeResourcePage{}, scanErr
 	}
-	sort.Strings(keys)
-	items := make([]NativeResource, 0, len(keys))
-	for _, key := range keys {
-		items = append(items, NativeResource{Kind: NativeResourceKindKey, Name: key})
-	}
+	items := redisKeyResources(ctx, client, keys)
 	return NativeResourcePage{
 		Items:      items,
 		NextCursor: strconv.FormatUint(next, 10),
@@ -261,6 +273,36 @@ func (c *redisGoClient) Scan(ctx context.Context, cursor uint64, match string, c
 	return keys, next, err
 }
 
+func redisKeyType(kind string) string {
+	switch strings.ToLower(kind) {
+	case "rejson-rl", "json":
+		return "json"
+	case "":
+		return "unknown"
+	default:
+		return strings.ToLower(kind)
+	}
+}
+
+// 只读取本页的类型。单个 TYPE 无权限时保留键名，不让整页扫描失败。
+func (c *redisGoClient) KeyTypes(ctx context.Context, keys []string) map[string]string {
+	pipe := c.client.Pipeline()
+	requests := make(map[string]*redis.StatusCmd, len(keys))
+	for _, key := range keys {
+		if _, ok := requests[key]; !ok {
+			requests[key] = pipe.Type(ctx, key)
+		}
+	}
+	_, _ = pipe.Exec(ctx)
+	types := make(map[string]string, len(requests))
+	for key, cmd := range requests {
+		if kind, err := cmd.Result(); err == nil {
+			types[key] = kind
+		}
+	}
+	return types
+}
+
 func (c *redisGoClient) Close() error {
 	return c.client.Close()
 }
@@ -270,6 +312,7 @@ func (c *redisGoClient) DescribeKey(ctx context.Context, name string) (NativeRes
 	if err != nil {
 		return NativeResourceDetails{}, err
 	}
+	kind = redisKeyType(kind)
 	ttl, err := c.client.TTL(ctx, name).Result()
 	if err != nil {
 		return NativeResourceDetails{}, err

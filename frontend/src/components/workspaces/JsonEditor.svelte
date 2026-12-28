@@ -1,4 +1,5 @@
 <script>
+  import EditorPane from '../ui/EditorPane.svelte';
   import { onMount } from 'svelte';
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap } from '@codemirror/view';
@@ -8,6 +9,7 @@
   import { syntaxHighlighting, HighlightStyle } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
 
+  export let layoutKey;
   export let value = '';
   export let label = 'JSON';
   export let height = '180px';
@@ -44,10 +46,12 @@
   // 外部切换对象时重置编辑历史，撤销不会带出另一份文档的内容。
   $: if (view && value !== view.state.doc.toString()) view.setState(state(value));
 </script>
-<div bind:this={host} style:height></div>
+<EditorPane {layoutKey} {label} {height}>
+  <div class="json-editor" bind:this={host}></div>
+</EditorPane>
 
 <style>
-  div { min-height: 108px; overflow: hidden; resize: vertical; border-radius: 7px; border: 1px solid var(--line); background: var(--bg-input); }
+  div { height: 100%; overflow: hidden; border-radius: 7px; border: 1px solid var(--line); background: var(--bg-input); }
   div:focus-within { border-color: var(--focus-ring); }
   div :global(.cm-editor) { height: 100%; color: var(--ink); outline: none; }
   div :global(.cm-scroller) { font: 12px/1.7 var(--mono); }

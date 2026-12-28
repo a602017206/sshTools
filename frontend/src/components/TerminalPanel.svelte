@@ -1,6 +1,11 @@
 <script>
+  import { initialSchemaName } from '../lib/jdbcProducts.js';
   import { assetsStore, connectionsStore, activeSessionIdStore } from '../stores.js';
   import Terminal from './Terminal.svelte';
+  import SshStart from './SshStart.svelte';
+  import OperationsCommands from './OperationsCommands.svelte';
+  import { resizePane } from '../lib/paneResize.js';
+  import { paneSize } from '../stores.js';
   import SelectedDatabaseObjects from './SelectedDatabaseObjects.svelte';
   import DatabaseTablePanel from './DatabaseTablePanel.svelte';
   import TableStructurePanel from './TableStructurePanel.svelte';
@@ -18,6 +23,7 @@
     sessionTabTitle,
     viewportIsConsole as isConsoleSession
   } from '../lib/sessionTabs.js';
+  import { jumpPath, reconnectDelays } from '../lib/sshRoute.js';
   import InputDialog from './ui/InputDialog.svelte';
   import { onMount, onDestroy, tick } from 'svelte';
   import { EventsOn } from '../../wailsjs/runtime/runtime.js';
@@ -42,6 +48,20 @@
   import { applyCharsetToSessionId, applyCharsetToSessionMap, normalizeTerminalCharset } from '../lib/terminalCharset.js';
 
   export let activeMode = 'ssh';
+  export let onCreateTunnel;
+  export let onEditTunnel;
+
+  import { createSSHInputQueue } from '../lib/sshInputQueue.js';
+
+  const enqueueSSH = createSSHInputQueue();
+  function sendOrdered(sessionId, send, data) {
+    const epoch = $connectionsStore.get(sessionId)?.inputEpoch;
+    return enqueueSSH(sessionId, () => {
+      const session = $connectionsStore.get(sessionId);
+      if (!session || session.disconnected || session.inputEpoch !== epoch) throw new Error('SSH 会话已断开');
+      return send(sessionId, data);
+    });
+  }
 
   let terminalRefs = {};
   let sessionsList = [];
@@ -60,6 +80,18 @@
   let databaseDesignerSequence = 0;
   const terminalOutputDecoder = new TextDecoder();
   let commandSuggestEnabled = true;
+  let hideOpsCommands = false;
+  let commandTarget;
+  let splitIds = [];
+  let vertical = false;
+  let viewportWidth = 0;
+  let viewportHeight = 0;
+  const splitRatio = paneSize('sshSplit', 50, 20, 80);
+  $: splitResize = {
+    axis: vertical ? 'y' : 'x', value: $splitRatio, min: 20, max: 80, step: 2, reset: 50,
+    pixelsPerUnit: (vertical ? viewportHeight : viewportWidth) / 100,
+    set: value => splitRatio.set(Math.round(value))
+  };
   let commandSuggestLimit = 8;
   let commandSuggestTabAccept = false;
 
@@ -76,7 +108,7 @@
     let failed = 0;
     for (const sessionId of sessionIds) {
       try {
-        await SendSSHData(sessionId, payload);
+        await sendOrdered(sessionId, SendSSHData, payload);
         sent += 1;
       } catch (error) {
         console.warn('Batch send failed:', sessionId, error);
@@ -117,7 +149,33 @@
   }, new Map());
   $: batchTargets = listBatchTargets(visibleSessions);
   $: activeVisibleSession = visibleSessions.find((session) => session.sessionId === $activeSessionIdStore) || null;
-  $: viewportIsConsole = isConsoleSession(activeVisibleSession);
+  $: sshActive = mode === 'ssh' && activeVisibleSession;
+  $: peerSessions = visibleSessions.filter(s => s.connected && s.sessionId !== $activeSessionIdStore);
+  // 成对记录窗口位置。切换焦点不互换窗口，关闭任一会话后解除对照。
+  $: if (splitIds.some(id => !$connectionsStore.has(id))) splitIds = [];
+  $: comparing = !!sshActive && splitIds.includes($activeSessionIdStore);
+  $: if (commandTarget && (hideOpsCommands || mode !== 'ssh' || commandTarget.id !== activeVisibleSession?.sessionId)) commandTarget = null;
+
+  function splitWith(id) {
+    splitIds = id ? [$activeSessionIdStore, id] : [];
+    terminalRefs[$activeSessionIdStore]?.focus();
+  }
+
+  function closeCommands() {
+    commandTarget = null;
+    if (mode === 'ssh') terminalRefs[$activeSessionIdStore]?.focus();
+  }
+
+  function fillCommand(command) {
+    const id = commandTarget?.id;
+    if (!id || id !== $activeSessionIdStore || mode !== 'ssh' || !$connectionsStore.get(id)?.connected) return false;
+    if (!terminalRefs[id]?.insertCommand(command)) return false;
+    closeCommands();
+    return true;
+  }
+
+  $: showTunnelList = mode === 'tunnel' && !visibleSessions.length;
+  $: viewportIsConsole = !showTunnelList && isConsoleSession(activeVisibleSession);
   $: visibleSessionIds = visibleSessions.map((session) => session.sessionId);
   $: tabCloseMenuFlags = sessionTabCloseMenuFlags(visibleSessionIds, tabContextSessionId);
   $: closeConfirmCopy = batchCloseConfirmCopy(pendingCloseIds, visibleSessions);
@@ -210,7 +268,7 @@
       conns.set(sessionId, {
         sessionId,
         connection: asset,
-        connected: true,
+        connected: false,
         createdAt: Date.now(),
         lastActivity: Date.now(),
         type: 'tunnel',
@@ -309,7 +367,8 @@
     }
   }
 
-  function handleDockerStatus(sessionId, connected) {
+  function handleWorkspaceStatus(sessionId, connected) {
+    if ($connectionsStore.get(sessionId)?.connected === connected) return;
     connectionsStore.update(conns => {
       const session = conns.get(sessionId);
       if (session) {
@@ -394,6 +453,10 @@
     const parentSession = $connectionsStore.get(sessionId);
     if (!parentSession) return;
 
+    const type = parentSession.connection?.metadata?.db_type;
+    if (databaseName && !schemaName && ['timescaledb', 'greenplum'].includes(type)) {
+      schemaName = initialSchemaName(type);
+    }
     const panelId = `dbquery_${sessionId}_${Date.now()}_${++databaseQuerySequence}`;
     const querySession = {
       sessionId: panelId,
@@ -485,8 +548,7 @@
   }
   
   // 导出 handleConnect 供 App.svelte 调用
-  export async function handleConnect(asset) {
-    console.log('Connecting to:', asset);
+  export async function handleConnect(asset, retryId = '') {
 
     // 检查 Wails 绑定是否可用
     if (!window.wailsBindings) {
@@ -503,6 +565,24 @@
       return;
     }
 
+    const jumpId = asset.metadata?.jump_connection_id;
+    const auto = asset.metadata?.auto_reconnect === 'true';
+    const secrets = {};
+    let route;
+    try { route = jumpPath($assetsStore, jumpId, asset.id); }
+    catch (error) { alert(error.message); return; }
+    for (const jump of route) {
+      const key = jump.auth_type === 'key';
+      if (key || !(await HasPassword?.(jump.id))) {
+        secrets[jump.id] = await requestInput({
+          title: '跳板机 · ' + jump.name,
+          message: key ? '请输入跳板机密钥口令，未加密可留空' : '请输入跳板机密码',
+          placeholder: key ? '跳板机 Passphrase' : '跳板机密码',
+          inputType: 'password', allowEmpty: key, trimValue: false
+        });
+        if (secrets[jump.id] === null) return;
+      }
+    }
     // 获取认证信息
     let authValue = '';
     let passphrase = '';
@@ -636,7 +716,7 @@
         await BindSessionConnection(sessionId, asset.id);
       }
       // 调用 Wails ConnectSSH API
-      await ConnectSSH(
+      const args = [
         sessionId,
         asset.host,
         asset.port,
@@ -646,8 +726,18 @@
         passphrase,
         size.cols,
         size.rows
-      );
+      ];
+      if (jumpId || auto) {
+        await window.wailsBindings.ConnectSSHRoute(...args, jumpId || '', secrets, auto);
+      } else {
+        await ConnectSSH(...args);
+      }
 
+      if (!$connectionsStore.has(sessionId)) {
+        await window.wailsBindings.CloseSSH(sessionId);
+        return;
+      }
+      if (newSession.disconnected) return;
       // 连接成功，更新会话状态
       newSession.connected = true;
       connectionsStore.update(conns => {
@@ -655,9 +745,11 @@
         return conns;
       });
 
+      if (retryId) await closeSession(retryId);
       // 连接成功后聚焦终端
       setTimeout(() => {
-        terminal.focus();
+        // 连接回调可能晚于用户在另一分窗中切换焦点。
+        if ($activeSessionIdStore === sessionId && !commandTarget && mode === 'ssh') terminal.focus();
       }, 100);
     } catch (error) {
       console.error('Failed to connect:', error);
@@ -667,8 +759,14 @@
         terminal.writeln(`\r\n连接失败: ${error.message || error}`);
       }
 
-      // 清理失败的会话
-      await closeSession(sessionId);
+      if (retryId && $connectionsStore.has(retryId)) {
+        await closeSession(sessionId);
+        handleTabChange(retryId);
+        terminalRefs[retryId]?.writeln('重连失败，仍可重新连接。' + (error.message || error));
+      } else {
+        markSSHDisconnected(sessionId);
+        await window.wailsBindings.CloseSSH(sessionId);
+      }
     }
   }
 
@@ -745,6 +843,7 @@
     const isDatabaseQueryPanel = session?.type === 'database' && session?.panelType === 'database-query';
     const isDatabaseDesignerPanel = session?.type === 'database' && session?.panelType === 'database-table-designer';
 
+    forgetRetry(sessionId);
     // 取消订阅
     const unsubscribe = sessionUnsubscribers.get(sessionId);
     if (unsubscribe) {
@@ -834,6 +933,82 @@
     }
   }
 
+  const retries = new Map();
+  function forgetRetry(id) {
+    clearTimeout(retries.get(id)?.timer);
+    retries.delete(id);
+  }
+
+  function stopRetry(id) {
+    forgetRetry(id);
+    markSSHDisconnected(id);
+    window.wailsBindings.CloseSSH(id).catch(console.error);
+  }
+
+  function scheduleRetry(id, attempt = 0) {
+    const session = $connectionsStore.get(id);
+    if (!session) return;
+    forgetRetry(id);
+    const seconds = reconnectDelays[attempt];
+    if (!seconds) {
+      terminalRefs[id]?.writeln('[自动重连次数已用完，可手动重新连接]');
+      stopRetry(id);
+      return;
+    }
+    const state = {};
+    retries.set(id, state);
+    const update = text => connectionsStore.update(items => {
+      const current = items.get(id);
+      if (current) current.retryStatus = text;
+      return items;
+    });
+    update(seconds + ' 秒后重连 · ' + (attempt + 1) + '/' + reconnectDelays.length);
+    state.timer = setTimeout(async () => {
+      if (retries.get(id) !== state) return;
+      update('重连中…');
+      try {
+        const api = window.wailsBindings;
+        const size = terminalRefs[id]?.getSize();
+        await api.BindSessionConnection(id, session.connection.id);
+        if (retries.get(id) !== state) return;
+        await api.SetSessionCharset(id, normalizeTerminalCharset(session.connection.metadata?.encoding));
+        if (retries.get(id) !== state) return;
+        await api.RetrySSH(id, size?.cols || 80, size?.rows || 24);
+        if (retries.get(id) !== state) return;
+        forgetRetry(id);
+        connectionsStore.update(items => {
+          const current = items.get(id);
+          if (current) Object.assign(current, { connected: true, disconnected: false, retryStatus: '' });
+          return items;
+        });
+        terminalRefs[id]?.writeln('[已自动重连 · 新 Shell，未重发命令]');
+        if ($activeSessionIdStore === id && mode === 'ssh') terminalRefs[id]?.focus();
+      } catch (error) {
+        if (retries.get(id) !== state) return;
+        const message = String(error?.message || error);
+        terminalRefs[id]?.writeln('[重连失败] ' + message);
+        if (/自动重连已停止|主机指纹|unable to authenticate/.test(message)) stopRetry(id);
+        else scheduleRetry(id, attempt + 1);
+      }
+    }, seconds * 1000);
+  }
+
+  function markSSHDisconnected(sessionId, keepEvents = false) {
+    const session = $connectionsStore.get(sessionId);
+    if (!session) return;
+    session.disconnected = true;
+    session.connected = false;
+    session.inputEpoch = (session.inputEpoch || 0) + 1;
+    session.retryStatus = '';
+    connectionsStore.update(conns => conns.set(sessionId, session));
+    if (splitIds.includes(sessionId)) splitWith('');
+    if (keepEvents) return;
+    sessionUnsubscribers.get(sessionId)?.();
+    sessionUnsubscribers.delete(sessionId);
+    sessionCloseUnsubscribers.get(sessionId)?.();
+    sessionCloseUnsubscribers.delete(sessionId);
+  }
+
   async function handleBackendSessionClosed(sessionId) {
     const session = $connectionsStore.get(sessionId);
     if (!session) return;
@@ -847,7 +1022,7 @@
     await removeSession(sessionId, { closeBackend: false });
   }
   
-  function handleTabChange(sessionId) {
+  export function handleTabChange(sessionId) {
     showTabContextMenu = false;
     if (!$connectionsStore.has(sessionId)) return;
     activeSessionIdStore.set(sessionId);
@@ -855,7 +1030,7 @@
     // 聚焦终端
     setTimeout(() => {
       const terminal = terminalRefs[sessionId];
-      if (terminal) {
+      if (terminal && $activeSessionIdStore === sessionId && !commandTarget) {
         terminal.focus();
         
         // 同步终端尺寸与后端
@@ -987,7 +1162,7 @@
     // Generate unique session ID
     const sessionId = `local_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-    // Create local session metadata
+    const localNumber = 1 + Math.max(0, ...sessionsList.filter(s => s.type === 'local').map(s => s.localNumber || 1));
     const newSession = {
       sessionId,
       connection: {
@@ -999,7 +1174,8 @@
       connected: false,
       createdAt: Date.now(),
       lastActivity: Date.now(),
-      tabName: 'Local',
+      tabName: '本地 ' + localNumber,
+      localNumber,
       type: 'local'
     };
 
@@ -1055,7 +1231,8 @@
 
       // Focus terminal
       setTimeout(() => {
-        terminal.focus();
+        // 连接回调可能晚于用户在另一分窗中切换焦点。
+        if ($activeSessionIdStore === sessionId && !commandTarget && mode === 'ssh') terminal.focus();
       }, 100);
     } catch (error) {
       console.error('Failed to start local shell:', error);
@@ -1305,6 +1482,7 @@
     }
 
     const session = $connectionsStore.get(sessionId);
+    if (session?.disconnected) return;
     const { SendSSHData, SendLocalShellData, SendDockerExecData } = window.wailsBindings || {};
 
     if (session && session.type === 'docker-exec') {
@@ -1321,7 +1499,7 @@
       }
     } else {
       if (typeof SendSSHData === 'function') {
-        SendSSHData(sessionId, data).catch(error => {
+        sendOrdered(sessionId, SendSSHData, data).catch(error => {
           console.error('Failed to send SSH data:', error);
         });
       }
@@ -1372,12 +1550,12 @@
     } else {
       if (typeof SendSSHDataBinary === 'function') {
         const encoded = encodeBase64(octets);
-        SendSSHDataBinary(sessionId, encoded).catch(error => {
+        sendOrdered(sessionId, SendSSHDataBinary, encoded).catch(error => {
           console.error('Failed to send SSH binary data:', error);
         });
       } else if (typeof SendSSHData === 'function') {
         const binary = encodeBinaryString(octets);
-        SendSSHData(sessionId, binary).catch(error => {
+        sendOrdered(sessionId, SendSSHData, binary).catch(error => {
           console.error('Failed to send SSH data:', error);
         });
       }
@@ -1391,6 +1569,7 @@
     }
 
     const session = $connectionsStore.get(sessionId);
+    if (session?.disconnected) return;
     const { ResizeSSH, ResizeLocalShell, ResizeDockerExec } = window.wailsBindings || {};
 
     if (session && session.type === 'docker-exec') {
@@ -1538,7 +1717,14 @@
 
   function subscribeToSessionClosed(sessionId, type) {
     const eventName = `${type}:closed:${sessionId}`;
-    const unsubscribe = EventsOn(eventName, () => {
+    const unsubscribe = EventsOn(eventName, (payload) => {
+      if (type === 'ssh' && payload?.reason === 'disconnected') {
+        const auto = $connectionsStore.get(sessionId)?.connection?.metadata?.auto_reconnect === 'true';
+        markSSHDisconnected(sessionId, auto);
+        if (auto) scheduleRetry(sessionId);
+        terminalRefs[sessionId]?.writeln('\r\n[SSH 连接已断开，可重新连接。未完成的命令不会自动重发。]');
+        return;
+      }
       handleBackendSessionClosed(sessionId).catch(error => {
         console.error('Failed to remove closed session:', error);
       });
@@ -1547,6 +1733,7 @@
   }
 
   onDestroy(() => {
+    for (const id of retries.keys()) forgetRetry(id);
     // 取消所有订阅
     sessionUnsubscribers.forEach(unsubscribe => {
       unsubscribe();
@@ -1577,6 +1764,7 @@
     if (!settings || typeof settings !== 'object') {
       return;
     }
+    if (typeof settings.hide_ops_commands === 'boolean') hideOpsCommands = settings.hide_ops_commands;
     if (typeof settings.command_suggest_enabled === 'boolean') {
       commandSuggestEnabled = settings.command_suggest_enabled;
     }
@@ -1659,12 +1847,12 @@
   });
 </script>
 
-<div class="h-full flex flex-col ops-workspace-chrome" on:click={closeTabContextMenu}>
+<div class="h-full flex flex-col ops-workspace-chrome" class:has-session={!!activeVisibleSession} on:click={closeTabContextMenu}>
   <!-- 标签栏 -->
   <div class="session-tabbar flex items-center border-b overflow-x-auto" style="border-color: var(--glass-border);">
     {#if visibleSessions.length === 0}
       <div class="px-4 py-2 text-xs ops-muted">
-        {mode === 'database' ? '没有数据库会话' : mode === 'docker' ? '没有 Docker 会话' : '没有活动连接'}
+        {mode === 'database' ? '没有数据库会话' : mode === 'docker' ? '没有 Docker 会话' : mode === 'tunnel' ? '隧道管理' : '没有活动连接'}
       </div>
     {:else}
       {#each visibleSessions as session (session.sessionId)}
@@ -1720,6 +1908,9 @@
       {/each}
     {/if}
 
+    {#if mode === 'tunnel'}
+      <button type="button" class="ops-icon-button px-3 py-2 text-xs whitespace-nowrap" on:click={onCreateTunnel}>＋ 新建隧道</button>
+    {/if}
     {#if mode === 'ssh'}
     <button
       on:click={handleNewLocalTerminal}
@@ -1744,16 +1935,80 @@
     {/if}
   </div>
 
+  {#if mode === 'ssh' && (sshActive || !hideOpsCommands)}
+    <div class="console-actions" role="toolbar" aria-label="终端操作">
+      {#if sshActive}
+        <span class="endpoint" title={sessionTabSubtitle(sshActive)}><i class:online={sshActive.connected}></i>{sessionTabSubtitle(sshActive)}</span>
+        {#if comparing}
+          <button on:click={() => vertical = !vertical}>{vertical ? '左右排列' : '上下排列'}</button>
+          <button on:click={() => splitWith('')}>退出分屏</button>
+        {:else if sshActive.connected && peerSessions.length}
+          <select aria-label="选择分屏会话" value="" on:change={e => splitWith(e.currentTarget.value)}>
+            <option value="">分屏对照</option>
+            {#each peerSessions as peer (peer.sessionId)}
+              <option value={peer.sessionId}>{sessionTabTitle(peer, tabOrdinalMap.get(peer.sessionId), tabSizeMap.get(tabSizeKey(peer)))} · {sessionTabSubtitle(peer)}</option>
+            {/each}
+          </select>
+        {/if}
+        {#if sshActive.retryStatus}
+          <span class="text-xs ops-muted">{sshActive.retryStatus}</span>
+          <button on:click={() => stopRetry(sshActive.sessionId)}>停止重连</button>
+        {:else if sshActive.disconnected}
+          <button class="ops-primary-button" on:click={() => handleConnect($assetsStore.find(c => c.id === sshActive.connection.id) || sshActive.connection, sshActive.sessionId)}>重新连接</button>
+        {:else}
+          <button on:click={() => sshActive.type === 'local' ? handleNewLocalTerminal() : handleConnect(sshActive.connection)}>再开一个</button>
+        {/if}
+        <button on:click={() => { terminalRefs[sshActive.sessionId]?.clear(); terminalRefs[sshActive.sessionId]?.focus(); }}>清屏</button>
+        <button on:click={() => { terminalRefs[sshActive.sessionId]?.scrollToBottom(); terminalRefs[sshActive.sessionId]?.focus(); }}>到底部</button>
+      {/if}
+      {#if !hideOpsCommands}
+        <button class="command-trigger" on:click={() => commandTarget = { id: activeVisibleSession?.sessionId }} aria-haspopup="dialog">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 3l5 5-5 5m6-1h6"/></svg>命令提示
+        </button>
+      {/if}
+    </div>
+  {/if}
+  {#if commandTarget}
+    <OperationsCommands target={activeVisibleSession} onClose={closeCommands} onInsert={fillCommand}/>
+  {/if}
+
   {#if dockerExecError}
     <div class="px-3 py-1.5 text-xs border-b" role="alert" style="color: var(--danger, #ef4444); border-color: var(--glass-border);">{dockerExecError}</div>
   {/if}
 
   <!-- 终端内容：保留全部会话挂载，仅按当前活动标签显示 -->
-  {#if sessionsList.length > 0}
-    <div class="terminal-stage flex-1 min-h-0">
-    <div class="terminal-content-area relative flex-1 flex flex-col ops-terminal-viewport" class:ops-terminal-viewport--console={viewportIsConsole} class:ops-terminal-viewport--panel={!viewportIsConsole} style="--session-accent: {activeVisibleSession ? sessionAccentColor(activeVisibleSession.sessionId) : 'transparent'};">
+  {#if mode === 'ssh' && !visibleSessions.length}
+    <SshStart assets={$assetsStore} onLocal={handleNewLocalTerminal} onConnect={handleConnect}/>
+  {/if}
+  {#if sessionsList.length > 0 || showTunnelList}
+    <div class="terminal-stage flex-1 min-h-0" class:parked={mode === 'ssh' && !visibleSessions.length}>
+    <div bind:clientWidth={viewportWidth} bind:clientHeight={viewportHeight}
+      class:vertical class:comparing style:--split-ratio={$splitRatio + '%'}
+      class="terminal-content-area relative flex-1 flex flex-col ops-terminal-viewport" class:ops-terminal-viewport--console={viewportIsConsole} class:ops-terminal-viewport--panel={!viewportIsConsole} style="--session-accent: {activeVisibleSession ? sessionAccentColor(activeVisibleSession.sessionId) : 'transparent'};">
+      {#if showTunnelList}
+        <section class="tunnel-list" aria-label="已保存的隧道">
+          <h2>SSH 隧道</h2>
+          {#each $assetsStore.filter(asset => asset.type === 'tunnel') as asset (asset.id)}
+            <button type="button" on:click={() => openTunnelSession({ asset, sessionId: `tunnel-${asset.id}` })}>
+              <strong>{asset.name}</strong>
+              <span>{asset.group} · {asset.tunnel_rules?.length || 0} 条规则</span>
+              <span>管理 →</span>
+            </button>
+          {:else}
+            <p>暂无隧道。点击上方“新建隧道”，选择 SSH 服务器并添加转发规则。</p>
+          {/each}
+        </section>
+      {/if}
+      {#if comparing}
+        <div class="split-grip" role="separator" tabindex="0" aria-valuenow={$splitRatio} aria-valuemin="20" aria-valuemax="80"
+          aria-orientation={vertical ? 'horizontal' : 'vertical'} aria-label="调整终端分屏" title="拖动调整，双击等分" use:resizePane={splitResize}></div>
+      {/if}
       {#each sessionsList as session (session.sessionId)}
         <div
+          class:first-pane={comparing && splitIds[0] === session.sessionId}
+          class:second-pane={comparing && splitIds[1] === session.sessionId}
+          on:pointerdown|capture={() => { if (comparing && splitIds.includes(session.sessionId)) activeSessionIdStore.set(session.sessionId); }}
+          on:focusin={() => { if (comparing && splitIds.includes(session.sessionId) && $activeSessionIdStore !== session.sessionId) activeSessionIdStore.set(session.sessionId); }}
           class="terminal-wrapper {
             $activeSessionIdStore === session.sessionId && sessionMatchesMode(session, mode) ? 'active' : 'inactive'
           }"
@@ -1802,15 +2057,20 @@
             {:else if session.type === 'database' && session.panelType === 'native-database'}
               <NativeDatabasePanel sessionId={session.sessionId} dbConfig={session.connection} />
             {:else if session.type === 'tunnel'}
-              <TunnelWorkspace
-                asset={session.connection}
-                active={$activeSessionIdStore === session.sessionId && sessionMatchesMode(session, mode)}
-              />
+              {#key session.tunnelRevision}
+                <TunnelWorkspace
+                  asset={session.connection}
+                  onEdit={onEditTunnel}
+                  onStatus={(ok) => handleWorkspaceStatus(session.sessionId, ok)}
+                  active={$activeSessionIdStore === session.sessionId && sessionMatchesMode(session, mode)}
+                />
+              {/key}
             {:else if session.type === 'docker'}
               <DockerWorkspace
+                active={$activeSessionIdStore === session.sessionId && sessionMatchesMode(session, mode)}
                 sessionId={session.sessionId}
                 connection={session.connection}
-                onStatus={(ok) => handleDockerStatus(session.sessionId, ok)}
+                onStatus={(ok) => handleWorkspaceStatus(session.sessionId, ok)}
                 onExec={(payload) => openDockerExecSession(session.sessionId, payload)}
               />
             {:else}
@@ -1834,7 +2094,7 @@
       {/each}
     </div>
     </div>
-  {:else}
+  {:else if mode !== 'ssh'}
     <div class="terminal-stage flex-1 min-h-0 flex items-center justify-center ops-muted">
       <div class="text-center ops-glass rounded-2xl px-8 py-7">
         <div class="text-base font-medium mb-2" style="color: var(--text-primary);">未选择连接</div>
@@ -1961,6 +2221,35 @@
     box-shadow: inset 3px 0 0 var(--tab-accent, var(--ops-signal)), inset 0 -2px 0 var(--tab-accent, var(--ops-signal));
   }
 
+  .tunnel-list { overflow: auto; padding: 20px; color: var(--text-primary); font-size: 13px; }
+  .tunnel-list h2 { margin-bottom: 12px; font-size: 16px; font-weight: 600; }
+  .tunnel-list button {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    width: 100%; text-align: left; padding: 12px; overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--border-primary); color: var(--text-secondary);
+  }
+  .tunnel-list strong { color: var(--text-primary); }
+  .tunnel-list button:hover { background: var(--bg-hover); }
+  .tunnel-list button span:last-child { color: var(--accent-hover); margin-left: auto; }
+
+  .console-actions {
+    display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding:6px 12px;
+    color:var(--text-secondary); font-size:12px; border-bottom:1px solid var(--glass-border);
+    background:var(--glass-bg); backdrop-filter:blur(12px);
+  }
+  .console-actions button,.console-actions select {
+    padding:4px 8px; border-radius:6px; white-space:nowrap; font-size:12px;
+    color:inherit; cursor:pointer; background:transparent;
+  }
+  .console-actions select { max-width:114px; }
+  .console-actions .command-trigger,.console-actions button:hover,.console-actions select:hover {
+    color:var(--accent-hover); background:var(--accent-subtle);
+  }
+  .command-trigger { display:flex; align-items:center; gap:5px; margin-left:auto; }
+  .endpoint { flex:1; min-width:82px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .endpoint i { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:7px; background:var(--text-secondary); }
+  .endpoint .online { background:#10b981; }
+  .terminal-stage.parked { display:none; }
   .terminal-stage {
     display: flex;
     flex-direction: column;
@@ -2011,6 +2300,18 @@
     pointer-events: auto;
     z-index: 1;
   }
+
+  .comparing .terminal-wrapper:is(.first-pane,.second-pane) {
+    opacity:1; pointer-events:auto; width:calc(var(--split-ratio) - 4px); transition:none;
+    box-shadow:inset 0 0 0 1px var(--glass-border); padding:2px;
+  }
+  .comparing .terminal-wrapper.active { box-shadow:inset 0 0 0 2px var(--session-accent); }
+  .comparing .terminal-wrapper.second-pane { left:calc(var(--split-ratio) + 4px); width:calc(100% - var(--split-ratio) - 4px); }
+  .comparing.vertical .terminal-wrapper:is(.first-pane,.second-pane) { width:100%; left:0; height:calc(var(--split-ratio) - 4px); }
+  .comparing.vertical .terminal-wrapper.second-pane { top:calc(var(--split-ratio) + 4px); height:calc(100% - var(--split-ratio) - 4px); }
+  .split-grip { position:absolute; z-index:3; left:calc(var(--split-ratio) - 4px); width:8px; height:100%; background:var(--glass-border); cursor:col-resize; touch-action:none; }
+  .vertical .split-grip { top:calc(var(--split-ratio) - 4px); left:0; width:100%; height:8px; cursor:row-resize; }
+  .split-grip:hover,.split-grip[data-dragging] { background:var(--accent-primary); }
 
   @media (prefers-reduced-motion: reduce) {
     .session-tab,

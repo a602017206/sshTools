@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  canTransferTo, transferScope, loadTransferTable, autoMapping, selectColumns, compareRows, selectedChanges
+  canTransferTo, transferScope, loadTransferTable, mappingSourceMetadata, loadSourceMetadata, autoMapping, selectColumns, compareRows, selectedChanges
 } from '../src/lib/tableTransfer.js';
 
 const fields = [
@@ -71,4 +71,29 @@ test('限制可写库、阻止跨 PostgreSQL 目录误写，超限时不静默�
     return JSON.stringify({ columns: ['id'], rows: Array(5001).fill(['1']) });
   } };
   await assert.rejects(loadTransferTable(api, scope), /未截断/);
+});
+
+test('导入列按同名字段补充说明，精确名称优先，大小写有歧义时不猜测', () => {
+  const fields = [
+    { name: 'id', description: '编号' },
+    { name: 'STATUS', description: '大写状态' },
+    { name: 'status', description: '小写状态' }
+  ];
+  const metadata = mappingSourceMetadata(['ID', 'status', 'Status', 'other'], fields);
+  assert.equal(metadata.ID.description, '编号');
+  assert.equal(metadata.status.description, '小写状态');
+  assert.equal(metadata.Status, undefined);
+  assert.equal(metadata.other, undefined);
+});
+
+test('同步从来源表读取说明，无法读取时仅按名称搜索', async () => {
+  const scope = { sessionId: 'source', database: 'app', schema: 'public', table: 'users' };
+  const api = { GetTableSchemaInSchema: async (...args) => {
+    assert.deepEqual(args, ['source', 'app', 'public', 'users']);
+    return { columns: [{ name: 'name', description: '原用户名' }] };
+  } };
+  const metadata = await loadSourceMetadata(api, scope, ['name']);
+  assert.equal(metadata.name.description, '原用户名');
+  api.GetTableSchemaInSchema = async () => { throw new Error('无元数据权限'); };
+  assert.deepEqual(await loadSourceMetadata(api, scope, ['name']), {});
 });

@@ -425,6 +425,18 @@ func (c *elasticsearchGoClient) perform(ctx context.Context, method, path string
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	if c.openSearch != nil {
+		// 请求只允许发往连接配置中的集群，路径不能替换主机或触发重定向。
+		if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || request.URL.IsAbs() || request.URL.Host != "" {
+			return nil, fmt.Errorf("OpenSearch 需要集群内的绝对路径")
+		}
+		request.URL.Scheme, request.URL.Host = c.endpoint.Scheme, c.endpoint.Host
+		request.Host = c.endpoint.Host
+		if c.user != "" {
+			request.SetBasicAuth(c.user, c.password)
+		}
+		return c.openSearch.Do(request)
+	}
 	return c.client.Perform(request)
 }
 

@@ -1,3 +1,9 @@
+import { parse, stringify } from 'lossless-json';
+
+export function formatMessage(text) {
+  return stringify(parse(text), null, 2);
+}
+
 export function messageRoutes(type, metadata) {
   if (type === 'rabbitmq') return [{ label: '默认交换机', route: {} }];
   if (type === 'rocketmq') {
@@ -45,6 +51,9 @@ export function createLocalQueue() {
       pending.set(target, rows);
       size++;
     },
+    peek(target, limit) {
+      return (pending.get(target) || []).slice(0, limit);
+    },
     consume(target, limit) {
       const rows = pending.get(target) || [];
       const batch = rows.splice(0, limit);
@@ -53,4 +62,33 @@ export function createLocalQueue() {
       return batch;
     }
   };
+}
+
+export function messageKind(row) {
+  if (row.truncated || row.binary) return 'preview';
+  if (/^\s*[\[{]/.test(row.value)) {
+    try { parse(row.value); return 'json'; } catch { /* 仍可作为普通文本读取 */ }
+  }
+  return 'text';
+}
+
+export function filterMessages(records, query, kind) {
+  const needle = query.trim().toLowerCase();
+  return records.filter(row => (!kind || row.kind === kind) && (!needle ||
+    [row.key, row.id, row.value, row.tag, row.offset, JSON.stringify(row.headers)]
+      .some(value => String(value ?? '').toLowerCase().includes(needle))));
+}
+
+// 消息位点来自 int64 字符串，不能经由 Number 计算下一批。
+export function nextKafkaOffset(records) {
+  const last = records.at(-1)?.offset;
+  if (typeof last !== 'string' || !/^\d+$/.test(last)) return '';
+  const next = BigInt(last) + 1n;
+  return next <= 9223372036854775807n ? String(next) : '';
+}
+
+export function partitionHealth(partition) {
+  if (partition.leader == null || partition.leader < 0) return '无 Leader';
+  if (!partition.replicas?.length || !Array.isArray(partition.isr)) return '暂无同步信息';
+  return partition.replicas.every(id => partition.isr.includes(id)) ? '同步正常' : '副本未同步';
 }

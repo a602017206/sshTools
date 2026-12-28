@@ -54,6 +54,10 @@ export function ConnectNativeDatabase(arg1:string,arg2:string,arg3:number,arg4:s
 
 export function ConnectSSH(arg1:string,arg2:string,arg3:number,arg4:string,arg5:string,arg6:string,arg7:string,arg8:number,arg9:number):Promise<void>;
 
+export function ConnectSSHRoute(arg1:string,arg2:string,arg3:number,arg4:string,arg5:string,arg6:string,arg7:string,arg8:number,arg9:number,arg10:string,arg11:Record<string, string>,arg12:boolean):Promise<void>;
+
+export function ConnectSSHViaJump(arg1:string,arg2:string,arg3:number,arg4:string,arg5:string,arg6:string,arg7:string,arg8:number,arg9:number,arg10:string,arg11:string):Promise<void>;
+
 export function CopilotCancel(arg1:string):Promise<void>;
 
 export function CopilotChat(arg1:copilot.ChatRequest):Promise<copilot.ChatResponse>;
@@ -236,6 +240,8 @@ export function MinifyJSON(arg1:string):Promise<string>;
 
 export function MutateNativeDatabaseResource(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<service.NativeMutationResult>;
 
+export function OpenDatabaseQuerySession(arg1:string,arg2:string,arg3:string):Promise<string>;
+
 export function ParseURL(arg1:string):Promise<Record<string, any>>;
 
 export function ProbeAllAssets():Promise<Array<main.AssetProbeResult>>;
@@ -269,6 +275,16 @@ export function ResizeSSH(arg1:string,arg2:number,arg3:number):Promise<void>;
 export function RestartDockerContainer(arg1:string,arg2:string):Promise<void>;
 
 export function RestartJDBCAgent():Promise<void>;
+
+export function ResolveSSHHostKey(arg1:string,arg2:boolean,arg3:string):Promise<void>;
+
+export function DiscardPausedTransfer(arg1:string,arg2:string):Promise<void>;
+
+export function PauseTransfer(arg1:string):Promise<void>;
+
+export function ResumeTransfer(arg1:string,arg2:string):Promise<string>;
+
+export function RetrySSH(arg1:string,arg2:number,arg3:number):Promise<void>;
 
 export function SaveBinaryFile(arg1:string,arg2:string):Promise<string>;
 
@@ -359,6 +375,10 @@ export function StopTunnelRule(arg1:string,arg2:string):Promise<void>;
 export function SuggestCommands(arg1:string,arg2:string,arg3:number):Promise<Array<service.CommandHistoryEntry>>;
 
 export function TestConnection(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string,arg6:string):Promise<void>;
+
+export function TestSSHRoute(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string,arg6:string,arg7:string,arg8:Record<string, string>):Promise<void>;
+
+export function TestConnectionViaJump(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string,arg6:string,arg7:string,arg8:string):Promise<void>;
 
 export function TestDatabaseConnection(arg1:string,arg2:number,arg3:string,arg4:string,arg5:string,arg6:string):Promise<void>;
 

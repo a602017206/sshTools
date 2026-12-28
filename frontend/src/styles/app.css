@@ -79,7 +79,7 @@
 }
 
 /* Dark First — 石墨青默认主题 */
-.dark {
+:root.dark {
   --bg-glow-1: rgba(148, 163, 184, 0.08);
   --bg-glow-2: rgba(71, 85, 105, 0.16);
   --bg-glow-3: rgba(30, 41, 59, 0.4);
@@ -571,7 +571,6 @@
 
   .ops-terminal-canvas {
     position: relative;
-    background-color: var(--ops-terminal-bg);
   }
 
   .dark .ops-terminal-canvas::before {
@@ -596,70 +595,52 @@
     display: none;
   }
 
+  /* 热区尺寸固定，悬停和拖动只改变线条颜色，避免相邻面板重排。 */
   .ops-split-handle {
     position: relative;
-    flex: 0 0 5px;
-    margin: -2px 0;
+    flex: 0 0 8px;
     cursor: row-resize;
-    z-index: 5;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
     background: transparent;
+    z-index: 5;
   }
 
-  .ops-split-handle::before {
+  .ops-split-handle::before, .ops-split-handle::after {
     content: '';
     position: absolute;
-    left: 0;
-    right: 0;
-    top: 2px;
-    height: 1px;
+    pointer-events: none;
     background: var(--border-primary);
   }
 
+  .ops-split-handle::before { inset: calc(50% - .5px) 0 auto; height: 1px; }
   .ops-split-handle::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(
-      180deg,
-      rgba(0, 0, 0, 0.18) 0%,
-      transparent 45%,
-      transparent 55%,
-      rgba(255, 255, 255, 0.03) 100%
-    );
-    opacity: 0.7;
-    pointer-events: none;
+    inset: calc(50% - 1.5px) auto auto calc(50% - 14px);
+    height: 3px;
+    width: 28px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--text-secondary) 45%, transparent);
   }
 
-  .ops-split-handle:hover::before,
-  .ops-split-handle:active::before {
-    background: var(--accent-primary);
+  .ops-split-handle-col { cursor: col-resize; }
+  .ops-split-handle-col::before { inset: 0 auto 0 calc(50% - .5px); width: 1px; height: auto; }
+  .ops-split-handle-col::after {
+    inset: calc(50% - 14px) auto auto calc(50% - 1.5px);
+    width: 3px;
+    height: 28px;
+  }
+
+  .ops-split-handle:is(:hover,:focus-visible,[data-dragging])::before,
+  .ops-split-handle:is(:hover,:focus-visible,[data-dragging])::after {
+    background: var(--accent-hover);
     box-shadow: 0 0 0 1px var(--accent-subtle);
   }
 
-  .ops-split-handle-col {
-    flex: 0 0 5px;
-    margin: 0 -2px;
-    cursor: col-resize;
-  }
-
-  .ops-split-handle-col::before {
-    top: 0;
-    bottom: 0;
-    left: 2px;
-    right: auto;
-    width: 1px;
-    height: auto;
-  }
-
-  .ops-split-handle-col::after {
-    background: linear-gradient(
-      90deg,
-      rgba(0, 0, 0, 0.18) 0%,
-      transparent 45%,
-      transparent 55%,
-      rgba(255, 255, 255, 0.03) 100%
-    );
-  }
+  .ops-split-handle:focus-visible { outline: 1px solid var(--accent-hover); outline-offset: -1px; }
+  html[data-pane-resize='x'] * { cursor: col-resize !important; }
+  html[data-pane-resize='y'] * { cursor: row-resize !important; }
+  html[data-pane-resize] * { user-select: none !important; -webkit-user-select: none !important; }
 
   .brand-watermark {
     display: inline-flex;
@@ -776,11 +757,8 @@
   }
 
   .ops-terminal-viewport--panel {
-    background: var(--glass-bg-strong);
     border: 1px solid var(--glass-border);
     box-shadow: var(--shadow-glass);
-    backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   }
 
   .ops-muted {

@@ -46,19 +46,22 @@ test('原生数据库类型提供默认端口和资源标签', () => {
   assert.deepEqual(databaseTypeConfig('redis'), {
     port: '6379',
     resourceLabel: '键',
-    requiresUsername: false
+    requiresUsername: false,
+    supportsAuthNone: true
   });
   assert.deepEqual(databaseTypeConfig('mongodb'), {
     port: '27017',
-    resourceLabel: '集合'
+    resourceLabel: '集合',
+    supportsAuthNone: true
   });
   assert.deepEqual(databaseTypeConfig('elasticsearch'), {
     port: '9200',
-    resourceLabel: '索引'
+    resourceLabel: '索引',
+    supportsAuthNone: true
   });
   assert.deepEqual(databaseTypeConfig('memcached'), {
     port: '11211',
-    resourceLabel: '统计项'
+    resourceLabel: '键', requiresUsername: false, requiresPassword: false, supportsAuthNone: true
   });
   assert.deepEqual(databaseTypeConfig('cassandra'), {
     port: '9042',
@@ -73,8 +76,6 @@ test('原生数据库类型提供默认端口和资源标签', () => {
   assert.deepEqual(databaseTypeConfig('kafka'), {
     port: '9092',
     resourceLabel: '主题',
-    requiresUsername: false,
-    requiresPassword: false,
     supportsAuthNone: true
   });
   assert.deepEqual(databaseTypeConfig('rocketmq'), {
@@ -88,28 +89,38 @@ test('原生数据库类型提供默认端口和资源标签', () => {
     port: '5672',
     resourceLabel: '队列',
     requiresUsername: false,
-    requiresPassword: false,
     supportsAuthNone: true
   });
 });
 
-test('Redis 使用仅密码认证，其他原生数据库默认需要用户名', () => {
+test('Redis 用户名可选，其他原生数据库默认需要用户名', () => {
   assert.equal(databaseTypeRequiresUsername('redis'), false);
   assert.equal(databaseTypeRequiresUsername('mongodb'), true);
-  assert.equal(databaseTypeRequiresUsername('kafka'), false);
+  assert.equal(databaseTypeRequiresUsername('kafka'), true);
 });
 
-test('Kafka 支持无认证且密码非必填', () => {
-  assert.equal(databaseTypeRequiresPassword('kafka'), false);
+test('消息连接根据显式选择的认证方式检查凭据', () => {
+  assert.equal(databaseTypeRequiresPassword('kafka'), true);
   assert.equal(databaseTypeRequiresPassword('rocketmq'), false);
-  assert.equal(databaseTypeRequiresPassword('rabbitmq'), false);
+  assert.equal(databaseTypeRequiresPassword('rabbitmq'), true);
   assert.equal(databaseTypeRequiresPassword('mysql'), true);
   assert.equal(databaseTypeRequiresPassword('redis'), true);
   assert.equal(databaseTypeSupportsAuthNone('kafka'), true);
   assert.equal(databaseTypeSupportsAuthNone('rocketmq'), true);
   assert.equal(databaseTypeSupportsAuthNone('rabbitmq'), true);
-  assert.equal(databaseTypeSupportsAuthNone('redis'), false);
   assert.equal(connectionAllowsEmptyPassword({ metadata: { db_type: 'kafka' }, auth_type: 'none' }), true);
-  assert.equal(connectionAllowsEmptyPassword({ metadata: { db_type: 'kafka' }, auth_type: 'password' }), true);
+  for (const db_type of ['kafka', 'rabbitmq']) {
+    assert.equal(connectionAllowsEmptyPassword({ metadata: { db_type }, auth_type: 'password' }), false);
+    assert.equal(connectionAllowsEmptyPassword({ metadata: { db_type }, auth_type: 'none' }), true);
+  }
   assert.equal(connectionAllowsEmptyPassword({ metadata: { db_type: 'mysql' }, auth_type: 'password' }), false);
+});
+
+test('Redis 和 Elasticsearch 只在显式无认证时允许空密码', () => {
+  for (const type of ['redis', 'elasticsearch']) {
+    assert.equal(databaseTypeSupportsAuthNone(type), true);
+    assert.equal(connectionAllowsEmptyPassword(type, 'password'), false);
+    assert.equal(connectionAllowsEmptyPassword(type, 'none'), true);
+  }
+  assert.equal(databaseTypeRequiresUsername('elasticsearch'), true);
 });

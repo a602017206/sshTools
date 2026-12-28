@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ type redisSetPayload struct {
 }
 
 type redisSavePayload struct {
+	Existing   bool              `json:"existing"`
+	KeepTTL    bool              `json:"keepTTL"`
 	Type       string            `json:"type"`
 	Value      string            `json:"value"`
 	Fields     map[string]string `json:"fields"`
@@ -37,6 +40,12 @@ type redisDeleteKeysPayload struct {
 }
 
 type redisQueryEnvelope struct {
+	Group    string `json:"group"`
+	Consumer string `json:"consumer"`
+	ID       string `json:"id"`
+	Oldest   bool   `json:"oldest"`
+	Type     string `json:"type"`
+	Search   string `json:"search"`
 	Mode     string `json:"mode"`
 	Command  string `json:"command"`
 	Pattern  string `json:"pattern"`
@@ -56,7 +65,9 @@ var redisCLIReadCommands = map[string]struct{}{
 	"SMEMBERS": {}, "SCARD": {}, "SISMEMBER": {}, "SSCAN": {},
 	"ZRANGE": {}, "ZRANGEBYSCORE": {}, "ZCARD": {}, "ZSCORE": {}, "ZSCAN": {},
 	"DBSIZE": {}, "INFO": {}, "PING": {}, "ECHO": {}, "KEYS": {}, "OBJECT": {}, "MEMORY": {},
-	"GETRANGE": {}, "DUMP": {},
+	"GETRANGE": {}, "DUMP": {}, "HMGET": {}, "HSCAN": {}, "ZRANK": {}, "ZREVRANGE": {},
+	"XLEN": {}, "XRANGE": {}, "XREVRANGE": {}, "XPENDING": {}, "XINFO": {},
+	"JSON.GET": {}, "JSON.TYPE": {}, "TIME": {},
 }
 
 func (s *redisNativeSession) MutateResource(ctx context.Context, parent, name, operation, payload string) (NativeMutationResult, error) {
@@ -66,13 +77,17 @@ func (s *redisNativeSession) MutateResource(ctx context.Context, parent, name, o
 	}
 	defer cleanup()
 	switch strings.TrimSpace(operation) {
+	case "stream":
+		return client.ChangeStream(ctx, name, payload)
+	case "collection_item":
+		return client.ChangeCollection(ctx, name, payload)
 	case "set":
 		return client.SetKey(ctx, name, payload)
 	case "save", "create_key":
 		if strings.TrimSpace(name) == "" {
 			return NativeMutationResult{}, fmt.Errorf("键名不能为空")
 		}
-		return client.SaveKeyValue(ctx, name, payload)
+		return client.SaveKeyValue(ctx, name, payload, strings.TrimSpace(operation) == "create_key")
 	case "delete":
 		return client.DeleteKey(ctx, name)
 	case "delete_keys":
@@ -120,7 +135,7 @@ func parseRedisDeleteKeysPayload(payload, fallbackName string) ([]string, error)
 	return unique, nil
 }
 
-func (s *redisNativeSession) ExecuteQuery(ctx context.Context, parent, _, query string) (NativeQueryResult, error) {
+func (s *redisNativeSession) ExecuteQuery(ctx context.Context, parent, name, query string) (NativeQueryResult, error) {
 	client, cleanup, err := s.redisClientFor(ctx, parent)
 	if err != nil {
 		return NativeQueryResult{}, err
@@ -131,6 +146,12 @@ func (s *redisNativeSession) ExecuteQuery(ctx context.Context, parent, _, query 
 		return NativeQueryResult{}, err
 	}
 	mode := strings.ToLower(strings.TrimSpace(envelope.Mode))
+	if mode == "stream" {
+		return client.StreamQuery(ctx, name, envelope)
+	}
+	if mode == "collection" {
+		return client.CollectionPage(ctx, name, envelope)
+	}
 	if mode == "scan" || (mode == "" && envelope.Pattern != "" && command == "") {
 		page, pageErr := s.ListSecondaryResourcesPage(ctx, parent, envelope.Pattern, envelope.Cursor, envelope.Count)
 		if pageErr != nil {
@@ -180,13 +201,62 @@ func tokenizeRedisCLI(command string) ([]any, error) {
 	if command == "" {
 		return nil, fmt.Errorf("Redis 命令不能为空")
 	}
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
-		return nil, fmt.Errorf("Redis 命令不能为空")
+	if strings.ContainsAny(command, "\r\n") {
+		return nil, fmt.Errorf("每次只能提交一行 Redis 命令")
 	}
-	args := make([]any, len(fields))
-	for i, field := range fields {
-		args[i] = field
+	var args []any
+	for len(command) > 0 {
+		var word strings.Builder
+		quote := byte(0)
+		if command[0] == '\'' || command[0] == '"' {
+			quote = command[0]
+			command = command[1:]
+		}
+		for len(command) > 0 {
+			remaining := command
+			c := command[0]
+			command = command[1:]
+			if quote != 0 && c == quote {
+				if len(command) > 0 && command[0] != ' ' && command[0] != '\t' {
+					return nil, fmt.Errorf("引号后需要空格")
+				}
+				quote = 0
+				break
+			}
+			if quote == 0 && (c == ' ' || c == '\t') {
+				break
+			}
+			// 单引号中的 JSON 保留原始反斜杠，双引号支持转义字符。
+			if c == '\\' && len(command) > 0 {
+				next := command[0]
+				if quote == '"' {
+					r, multi, tail, err := strconv.UnquoteChar(remaining, '"')
+					if err != nil {
+						return nil, fmt.Errorf("无效的双引号转义")
+					}
+					if multi {
+						word.WriteRune(r)
+					} else {
+						word.WriteByte(byte(r))
+					}
+					command = tail
+					continue
+				}
+				if (quote == '\'' && next == '\'') || (quote == 0 && (next == ' ' || next == '\t')) {
+					c = next
+					command = command[1:]
+				}
+			}
+			word.WriteByte(c)
+		}
+		if quote != 0 {
+			return nil, fmt.Errorf("Redis 参数引号未闭合")
+		}
+		args = append(args, word.String())
+		command = strings.TrimLeft(command, " \t")
+	}
+	if args[0] == "" {
+		return nil, fmt.Errorf("Redis 命令不能为空")
 	}
 	return args, nil
 }
@@ -200,6 +270,14 @@ func validateRedisCLI(args []any, readOnlyOnly bool) error {
 		if strings.HasPrefix(cmd, prefix) {
 			return fmt.Errorf("拒绝执行危险 Redis 命令: %s", cmd)
 		}
+	}
+	// 各条命令可能使用不同的池连接，不允许改变连接状态。
+	switch cmd {
+	case "SELECT", "AUTH", "HELLO", "RESET", "QUIT", "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "MONITOR", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "READONLY", "READWRITE", "ASKING", "CLIENT":
+		return fmt.Errorf("CLI 不支持改变连接状态的命令 %s，请通过连接设置或逻辑库选择器操作", cmd)
+	}
+	if readOnlyOnly && cmd == "MEMORY" && len(args) > 1 && strings.EqualFold(fmt.Sprint(args[1]), "PURGE") {
+		return fmt.Errorf("只读模式下不允许命令: MEMORY PURGE")
 	}
 	if readOnlyOnly {
 		if _, ok := redisCLIReadCommands[cmd]; !ok {
@@ -284,6 +362,12 @@ func (c *redisGoClient) DoCommand(ctx context.Context, args []any) (NativeQueryR
 
 func redisCommandResult(value any) any {
 	switch typed := value.(type) {
+	case map[any]any:
+		out := make(map[string]any, len(typed))
+		for k, item := range typed {
+			out[fmt.Sprint(k)] = redisCommandResult(item)
+		}
+		return out
 	case []any:
 		out := make([]any, len(typed))
 		for i, item := range typed {
@@ -310,53 +394,113 @@ func parseRedisSavePayload(payload string) (redisSavePayload, error) {
 	if parsed.Type == "" {
 		return redisSavePayload{}, fmt.Errorf("save payload 缺少 type")
 	}
+	if parsed.Type == "json" && !json.Valid([]byte(parsed.Value)) {
+		return redisSavePayload{}, fmt.Errorf("内容不是合法的 JSON")
+	}
 	return parsed, nil
 }
 
-func (c *redisGoClient) SaveKeyValue(ctx context.Context, name, payload string) (NativeMutationResult, error) {
+func (c *redisGoClient) SaveKeyValue(ctx context.Context, name, payload string, createOnly bool) (NativeMutationResult, error) {
 	parsed, err := parseRedisSavePayload(payload)
 	if err != nil {
 		return NativeMutationResult{}, err
 	}
-	pipe := c.client.Pipeline()
-	if err := writeRedisValue(ctx, pipe, name, parsed); err != nil {
-		return NativeMutationResult{}, err
+	if createOnly {
+		err = c.createRedisValue(ctx, name, parsed)
+	} else if parsed.Type == "json" {
+		// 直接交给 RedisJSON 解析，无需经由 float64 转换。
+		err = c.client.JSONSetMode(ctx, name, ".", parsed.Value, "XX").Err()
+	} else if parsed.Type == "string" && parsed.Existing {
+		args := redis.SetArgs{Mode: "XX", KeepTTL: parsed.KeepTTL}
+		if !args.KeepTTL {
+			args.TTL = redisDuration(parsed.TTLSeconds)
+		}
+		err = c.client.SetArgs(ctx, name, parsed.Value, args).Err()
+	} else {
+		err = c.saveRedisValue(ctx, name, parsed)
 	}
-	if parsed.Type != "string" && parsed.TTLSeconds != nil && *parsed.TTLSeconds > 0 {
-		pipe.Expire(ctx, name, time.Duration(*parsed.TTLSeconds)*time.Second)
+	if err == redis.Nil {
+		return NativeMutationResult{}, fmt.Errorf("键已过期或不存在，请重新扫描")
 	}
-	if _, err := pipe.Exec(ctx); err != nil {
+	if err != nil {
 		return NativeMutationResult{}, err
 	}
 	return NativeMutationResult{Summary: fmt.Sprintf("%s 键已保存", parsed.Type)}, nil
 }
+
+// 新建键不能复用编辑时的覆盖逻辑。并发创建冲突时保留先写入的值和 TTL。
+func (c *redisGoClient) createRedisValue(ctx context.Context, name string, value redisSavePayload) error {
+	conflict := fmt.Errorf("键已存在，请使用其他键名")
+	if value.Type == "string" {
+		created, err := c.client.SetNX(ctx, name, value.Value, redisDuration(value.TTLSeconds)).Result()
+		if err == nil && !created {
+			return conflict
+		}
+		return err
+	}
+	err := c.client.Watch(ctx, func(tx *redis.Tx) error {
+		exists, err := tx.Exists(ctx, name).Result()
+		if err != nil {
+			return err
+		}
+		if exists != 0 {
+			return conflict
+		}
+		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			return writeRedisValue(ctx, p, name, value)
+		})
+		return err
+	}, name)
+	if err == redis.TxFailedErr {
+		return conflict
+	}
+	return err
+}
+
+func (c *redisGoClient) saveRedisValue(ctx context.Context, name string, parsed redisSavePayload) error {
+	pipe := c.client.Pipeline()
+	if parsed.Type != "string" {
+		pipe.Del(ctx, name)
+	}
+	if err := writeRedisValue(ctx, pipe, name, parsed); err != nil {
+		return err
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+var errEmptyRedisCollection = fmt.Errorf("请至少填写一个有效的集合项")
 
 func writeRedisValue(ctx context.Context, pipe redis.Pipeliner, name string, parsed redisSavePayload) error {
 	switch parsed.Type {
 	case "string":
 		pipe.Set(ctx, name, parsed.Value, redisDuration(parsed.TTLSeconds))
 	case "hash":
-		pipe.Del(ctx, name)
-		if len(parsed.Fields) > 0 {
-			pipe.HSet(ctx, name, parsed.Fields)
+		if len(parsed.Fields) == 0 {
+			return errEmptyRedisCollection
 		}
+		pipe.HSet(ctx, name, parsed.Fields)
 	case "list":
-		pipe.Del(ctx, name)
-		if len(parsed.Items) > 0 {
-			pipe.RPush(ctx, name, redisStringArgs(parsed.Items)...)
+		if len(parsed.Items) == 0 {
+			return errEmptyRedisCollection
 		}
+		pipe.RPush(ctx, name, redisStringArgs(parsed.Items)...)
 	case "set":
-		pipe.Del(ctx, name)
-		if len(parsed.Members) > 0 {
-			pipe.SAdd(ctx, name, redisStringArgs(parsed.Members)...)
+		if len(parsed.Members) == 0 {
+			return errEmptyRedisCollection
 		}
+		pipe.SAdd(ctx, name, redisStringArgs(parsed.Members)...)
 	case "zset":
-		pipe.Del(ctx, name)
-		if members := redisZSetMembers(parsed.Entries); len(members) > 0 {
-			pipe.ZAdd(ctx, name, members...)
+		members := redisZSetMembers(parsed.Entries)
+		if len(members) == 0 {
+			return errEmptyRedisCollection
 		}
+		pipe.ZAdd(ctx, name, members...)
 	default:
 		return fmt.Errorf("不支持的 Redis 类型: %s", parsed.Type)
+	}
+	if parsed.Type != "string" && parsed.TTLSeconds != nil && *parsed.TTLSeconds > 0 {
+		pipe.Expire(ctx, name, redisDuration(parsed.TTLSeconds))
 	}
 	return nil
 }
@@ -388,110 +532,47 @@ func redisStringArgs(values []string) []any {
 
 func (c *redisGoClient) readKeyPreview(ctx context.Context, kind, name string, data map[string]any) error {
 	switch kind {
-	case "string":
-		return c.readStringPreview(ctx, name, data)
-	case "hash":
-		return c.readHashPreview(ctx, name, data)
-	case "list":
-		return c.readListPreview(ctx, name, data)
-	case "set":
-		return c.readSetPreview(ctx, name, data)
-	case "zset":
-		return c.readZSetPreview(ctx, name, data)
+	case "string", "json":
+		return c.readStringPreview(ctx, kind, name, data)
+	case "stream":
+		length, err := c.client.XLen(ctx, name).Result()
+		data["length"] = length
+		return err
+	case "hash", "list", "set", "zset":
+		return c.collectionPreview(ctx, kind, name, data)
 	default:
 		data["unsupportedPreview"] = true
 	}
 	return nil
 }
 
-func (c *redisGoClient) readStringPreview(ctx context.Context, name string, data map[string]any) error {
-	value, err := c.client.Get(ctx, name).Result()
-	if err != nil && err != redis.Nil {
+func (c *redisGoClient) readStringPreview(ctx context.Context, kind, name string, data map[string]any) error {
+	var value string
+	var err error
+	if kind == "json" {
+		value, err = c.client.JSONGet(ctx, name).Result()
+	} else {
+		value, err = c.client.Get(ctx, name).Result()
+	}
+	if err != nil {
 		return err
 	}
+	setRedisStringPreview(data, kind, value)
+	return nil
+}
+
+func setRedisStringPreview(data map[string]any, kind, value string) {
 	data["length"] = len(value)
-	if len(value) > redisPreviewLimit {
-		value = value[:redisPreviewLimit]
+	limit := redisPreviewLimit
+	const jsonLimit = 256 << 10
+	if kind == "json" || (len(value) > limit && len(value) <= jsonLimit && json.Valid([]byte(value))) {
+		limit = jsonLimit
+	}
+	if len(value) > limit {
+		value = value[:limit]
 		data["truncated"] = true
 	}
 	data["value"] = value
-	return nil
-}
-
-func (c *redisGoClient) readHashPreview(ctx context.Context, name string, data map[string]any) error {
-	fields, err := c.client.HGetAll(ctx, name).Result()
-	if err != nil {
-		return err
-	}
-	data["length"] = len(fields)
-	if len(fields) > redisCollectionPreviewLimit {
-		data["truncated"] = true
-	}
-	data["fields"] = limitRedisMap(fields, redisCollectionPreviewLimit)
-	return nil
-}
-
-func (c *redisGoClient) readListPreview(ctx context.Context, name string, data map[string]any) error {
-	items, err := c.client.LRange(ctx, name, 0, redisCollectionPreviewLimit-1).Result()
-	if err != nil {
-		return err
-	}
-	length, _ := c.client.LLen(ctx, name).Result()
-	data["items"] = items
-	data["length"] = length
-	if length > int64(len(items)) {
-		data["truncated"] = true
-	}
-	return nil
-}
-
-func (c *redisGoClient) readSetPreview(ctx context.Context, name string, data map[string]any) error {
-	members, err := c.client.SMembers(ctx, name).Result()
-	if err != nil {
-		return err
-	}
-	count, _ := c.client.SCard(ctx, name).Result()
-	if len(members) > redisCollectionPreviewLimit {
-		members = members[:redisCollectionPreviewLimit]
-		data["truncated"] = true
-	}
-	data["members"] = members
-	data["length"] = count
-	return nil
-}
-
-func (c *redisGoClient) readZSetPreview(ctx context.Context, name string, data map[string]any) error {
-	items, err := c.client.ZRangeWithScores(ctx, name, 0, redisCollectionPreviewLimit-1).Result()
-	if err != nil {
-		return err
-	}
-	pairs := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		pairs = append(pairs, map[string]any{"member": item.Member, "score": item.Score})
-	}
-	count, _ := c.client.ZCard(ctx, name).Result()
-	data["entries"] = pairs
-	data["length"] = count
-	if count > int64(len(items)) {
-		data["truncated"] = true
-	}
-	return nil
-}
-
-func limitRedisMap(values map[string]string, limit int) map[string]string {
-	if len(values) <= limit {
-		return values
-	}
-	limited := make(map[string]string, limit)
-	count := 0
-	for key, value := range values {
-		limited[key] = value
-		count++
-		if count >= limit {
-			break
-		}
-	}
-	return limited
 }
 
 func redisKeySummary(kind string, ttl time.Duration) string {

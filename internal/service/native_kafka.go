@@ -13,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
 type KafkaNativeClient interface {
@@ -88,7 +89,20 @@ func (kafkaFranzClientFactory) New(_ context.Context, cfg NativeDatabaseConfig) 
 	if port == 0 {
 		port = 9092
 	}
-	client, err := kgo.NewClient(kgo.SeedBrokers(host+":"+strconv.Itoa(port)), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.RecordDeliveryTimeout(15*time.Second))
+	opts := []kgo.Opt{
+		kgo.SeedBrokers(host + ":" + strconv.Itoa(port)),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+		kgo.RecordDeliveryTimeout(15 * time.Second),
+	}
+	user := strings.TrimSpace(cfg.User)
+	if user != "" || cfg.Password != "" {
+		if user == "" || cfg.Password == "" {
+			return nil, fmt.Errorf("Kafka SCRAM-SHA-256 认证需要用户名和密码")
+		}
+		auth := scram.Auth{User: user, Pass: cfg.Password}
+		opts = append(opts, kgo.SASL(auth.AsSha256Mechanism()))
+	}
+	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +145,10 @@ func (c *kafkaFranzClient) DescribeTopic(ctx context.Context, name string) (Nati
 	if topic.ErrorCode != 0 {
 		return NativeResourceDetails{}, fmt.Errorf("读取 Kafka Topic %s 失败: %s", name, kerr.ErrorForCode(topic.ErrorCode))
 	}
+	// Broker 返回的顺序不固定。让详情表和默认发送分区使用相同的数字顺序。
+	sort.Slice(topic.Partitions, func(i, j int) bool {
+		return topic.Partitions[i].Partition < topic.Partitions[j].Partition
+	})
 	partitions := make([]map[string]any, 0, len(topic.Partitions))
 	for _, partition := range topic.Partitions {
 		partitions = append(partitions, map[string]any{"id": partition.Partition, "leader": partition.Leader, "replicas": partition.Replicas, "isr": partition.ISR})

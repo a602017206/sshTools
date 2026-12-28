@@ -118,12 +118,15 @@ func TestInspectContainerMapsDetail(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"Id":      id,
-			"Name":    "/my-app",
-			"Image":   "sha256:abc",
-			"Created": "2023-11-14T22:13:30.123456789Z",
+			"Id":           id,
+			"Name":         "/my-app",
+			"Image":        "sha256:abc",
+			"Created":      "2023-11-14T22:13:30.123456789Z",
+			"RestartCount": 4,
 			"State": map[string]any{
-				"Status": "running",
+				"Status":    "running",
+				"StartedAt": "2026-01-01T00:00:00Z",
+				"Health":    map[string]any{"Status": "unhealthy"},
 			},
 			"Config": map[string]any{
 				"Image":      "nginx:latest",
@@ -133,6 +136,8 @@ func TestInspectContainerMapsDetail(t *testing.T) {
 			},
 			"HostConfig": map[string]any{
 				"NetworkMode": "bridge",
+				"Memory":      1073741824, "NanoCpus": 500000000,
+				"RestartPolicy": map[string]any{"Name": "always"},
 			},
 			"Mounts": []map[string]any{
 				{"Source": "/host/data", "Destination": "/data"},
@@ -150,6 +155,9 @@ func TestInspectContainerMapsDetail(t *testing.T) {
 	detail, err := c.InspectContainer(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if detail.Health != "unhealthy" || detail.RestartCount != 4 || detail.StartedAt == "" || detail.MemoryLimit != 1073741824 || detail.NanoCPUs != 500000000 || detail.RestartPolicy != "always" {
+		t.Fatalf("unexpected diagnostics: %+v", detail)
 	}
 	if detail.Name != "my-app" {
 		t.Fatalf("Name: got %q, want my-app", detail.Name)
@@ -260,5 +268,29 @@ func TestFollowContainerLogsStreamAndContextCancel(t *testing.T) {
 			t.Fatal("server did not observe canceled request context")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTTYContainerLogs(t *testing.T) {
+	for _, text := range []string{"短\n", "终端日志 tty-log\r\n"} {
+		c, srv := newTestDockerClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/vnd.docker.raw-stream")
+			io.WriteString(w, text)
+		}))
+		got, err := c.GetContainerLogs(t.Context(), "tty", 1)
+		if err != nil || got != text {
+			t.Errorf("TTY 历史日志 %q %v", got, err)
+		}
+		rc, err := c.FollowContainerLogs(t.Context(), "tty", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || string(data) != text {
+			t.Errorf("TTY 跟随 %q %v", data, err)
+		}
+		c.Close()
+		srv.Close()
 	}
 }

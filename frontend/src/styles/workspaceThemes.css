@@ -1,0 +1,145 @@
+/* 工作台风格与按钮强调色、终端色板独立。 */
+:root[data-workspace-style="aurora"] {
+  --canvas: #d3e2f6; --surface: #f4f8ff; --ink: #17254a;
+  --tint: #5476cd; --edge: #22b6ba; --frame-radius: 19px;
+}
+:root.dark[data-workspace-style="aurora"] {
+  --canvas: #101632; --surface: #1b2649; --ink: #edf5ff;
+  --tint: #9892ff; --edge: #50e7d6;
+}
+:root[data-workspace-style="alpine"] {
+  --canvas: #d9e4d5; --surface: #f9f9ed; --ink: #18372e;
+  --tint: #427568; --edge: #b09d68; --frame-radius: 11px;
+}
+:root.dark[data-workspace-style="alpine"] {
+  --canvas: #0b211f; --surface: #1b3330; --ink: #f2f7e8;
+  --tint: #91d0ac; --edge: #c4bb85;
+}
+:root[data-workspace-style="blueprint"] {
+  --canvas: #cce3f5; --surface: #f0f8ff; --ink: #102e56;
+  --tint: #1568b4; --edge: #328ac2; --frame-radius: 4px;
+}
+:root.dark[data-workspace-style="blueprint"] {
+  --canvas: #071c35; --surface: #102c4b; --ink: #e2f5ff;
+  --tint: #4abcff; --edge: #41b9ea;
+}
+:root[data-workspace-style="sunset"] {
+  --canvas: #f8d9cb; --surface: #fff7f0; --ink: #462535;
+  --tint: #bd5464; --edge: #eb944f; --frame-radius: 16px;
+}
+:root.dark[data-workspace-style="sunset"] {
+  --canvas: #29162d; --surface: #3b2238; --ink: #ffefe3;
+  --tint: #ff8a9e; --edge: #ffa25e;
+}
+
+:root[data-workspace-style]:not([data-workspace-style="classic"]) {
+  --bg-0: var(--canvas);
+  --bg-primary: color-mix(in srgb, var(--canvas) 70%, var(--surface));
+  --bg-secondary: var(--surface);
+  --bg-tertiary: color-mix(in srgb, var(--surface) 92%, var(--tint));
+  --bg-input: color-mix(in srgb, var(--surface) 70%, var(--input-base, white));
+  --bg-input-focus: var(--bg-input);
+  --bg-elevated: var(--surface);
+  --bg-hover: color-mix(in srgb, var(--tint) 10%, transparent);
+  --bg-active: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --accent-subtle: var(--bg-active);
+  --text-primary: var(--ink);
+  --text-secondary: color-mix(in srgb, var(--ink) 79%, var(--surface));
+  --text-tertiary: color-mix(in srgb, var(--ink) 68%, var(--surface));
+  --border-primary: color-mix(in srgb, var(--ink) 16%, transparent);
+  --border-secondary: color-mix(in srgb, var(--ink) 9%, transparent);
+  --glass-bg: color-mix(in srgb, var(--surface) 83%, transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--surface) 97%, transparent);
+  --glass-border: color-mix(in srgb, var(--tint) 28%, transparent);
+  --glass-highlight: color-mix(in srgb, var(--surface) 82%, var(--edge));
+  --ops-topbar-bg: color-mix(in srgb, var(--surface) 88%, transparent);
+  --ops-sidebar-bg: var(--glass-bg);
+  --ops-rail-bg: var(--bg-tertiary);
+  --ops-panel-bg: var(--glass-bg-strong);
+  --shadow-glass: inset 0 1px 0 var(--glass-highlight), 0 8px 30px -16px color-mix(in srgb, var(--canvas) 48%, #10142c);
+  --panel-wash: linear-gradient(125deg, var(--bg-hover), transparent 48%, color-mix(in srgb, var(--edge) 10%, transparent));
+}
+:root.dark { --input-base: #030b15; }
+:root[data-workspace-style="blueprint"] { --shadow-glass: inset 0 0 0 1px var(--border-secondary); }
+
+:root[data-workspace-style]:not([data-workspace-style="classic"]) .ops-shell {
+  background: var(--canvas);
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]):not([data-bg-image]) .ops-shell::before {
+  display: none;
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) .ops-workspace-chrome:not(.has-session) {
+  background: color-mix(in srgb, var(--surface) 12%, transparent);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) :is(.ops-topbar, .ops-float-panel, .session-tabbar, .ops-wall-overlay) {
+  background-image: var(--panel-wash);
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) :is(.ops-workspace-chrome, .ops-float-panel, .ops-wall-overlay, .terminal-stage > .ops-glass, .ops-dashboard .metric-card) {
+  border-radius: var(--frame-radius);
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) .domain-rail {
+  background: var(--panel-wash), var(--ops-rail-bg);
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) :is(.mode-pill button.active, .domain-rail__item.active) {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--surface) 82%, var(--accent-primary));
+  box-shadow: inset 0 0 0 1px var(--glass-border);
+}
+:root[data-workspace-style]:not([data-workspace-style="classic"]) .ops-dashboard {
+  --panel: var(--glass-bg-strong);
+}
+:root[data-workspace-style="blueprint"] :is(.mode-pill, .mode-pill button, .domain-rail__item, .ops-terminal-viewport) {
+  border-radius: var(--frame-radius);
+}
+
+/* 活动工作区只合成一次底色，避免外框和内容逐层遮挡主题。 */
+.ops-workspace-chrome.has-session {
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+:root { --panel-base: var(--surface, #fff); }
+:root.dark { --panel-base: var(--surface, #162030); }
+.ops-terminal-viewport--console, .glass-sample--terminal {
+  background: color-mix(in srgb, var(--ops-terminal-bg), transparent var(--terminal-transparency, 0%));
+  -webkit-backdrop-filter: var(--terminal-filter, none);
+  backdrop-filter: var(--terminal-filter, none);
+}
+.ops-terminal-viewport--panel, .glass-sample--panel {
+  background: color-mix(in srgb, var(--panel-base), transparent var(--panel-transparency, 0%));
+  -webkit-backdrop-filter: var(--panel-filter, none);
+  backdrop-filter: var(--panel-filter, none);
+}
+
+/* Svelte 会按组件内最长选择器重复添加作用域类，覆盖仅限以下底板的背景色。
+   输入框、固定表头、菜单和浮层保留独立底色。 */
+.ops-terminal-viewport--panel .terminal-wrapper :is(
+  .object-browser, .object-browser__header, .object-browser__toolbar,
+  .table-workspace, .table-workspace__context, .table-workspace__query-strip,
+  .table-workspace__content, .table-workspace__sql-panel, .table-workspace__batch,
+  .table-workspace__status, .table-workspace__content .record, .sql-editor,
+  .table-designer, .table-designer .grid-wrap, .table-designer pre,
+  .db-workspace, .native-database-panel, .native-database-panel__header,
+  .native-database-panel__toolbar--top, .native-database-panel__tabs,
+  .native-database-panel__content, .native-database-panel__list,
+  .docker-workspace, .docker-detail-shell, .docker-detail, .docker-res-detail,
+  .tunnel-workspace
+) {
+  background-color: transparent !important;
+}
+.ops-terminal-viewport--panel .terminal-wrapper :is(
+  .table-workspace__inspector, .object-browser__details, .native-database-panel__inspector,
+  .container-tools, .tunnel-workspace .tools, .tunnel-workspace footer,
+  .db-workspace .request-editor, .db-workspace pre, .native-database-panel .editor,
+  .db-workspace .json-editor, .db-workspace .records > .record
+) {
+  background-color: var(--bg-hover) !important;
+}
+.ops-terminal-viewport--panel .table-workspace__grid-row .table-workspace__check-cell {
+  background-color: var(--panel-base) !important;
+}
+.ops-terminal-viewport--panel .table-workspace__grid-row--selected .table-workspace__check-cell {
+  background-color: color-mix(in srgb, var(--panel-base) 82%, var(--accent-primary)) !important;
+}

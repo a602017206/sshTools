@@ -148,7 +148,7 @@
 {#if notice}<div class="db-note" role="status">{notice}</div>{/if}
 <div class="db-split">
   {#key kind}
-    <ResourceBrowser items={list} selected={creating ? '' : name} label={templateKinds[kind]} loading={busy} disabled={busy}
+    <ResourceBrowser layoutKey="esTemplates" items={list} selected={creating ? '' : name} label={templateKinds[kind]} loading={busy} disabled={busy}
       onSelect={next => (creating || next !== name) && guard(() => select(next))} />
   {/key}
   <main class="db-main">
@@ -184,7 +184,7 @@
         {#if simulation && simulatedText === text}
           <details open><summary>模拟结果 · 未写入集群</summary><pre>{simulation}</pre></details>
         {/if}
-        <JsonEditor bind:value={text} label="模板定义" height="clamp(230px, 52vh, 660px)" />
+        <JsonEditor layoutKey="esTemplateBody" bind:value={text} label="模板定义" height="clamp(230px, 52vh, 660px)" />
       </div>
     {:else}
       <div class="db-empty">{busy ? '正在加载模板…' : '选择左侧模板，或新建一份模板。'}</div>

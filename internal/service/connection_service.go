@@ -11,6 +11,7 @@ import (
 
 // ConnectionService handles SSH connection management operations
 type ConnectionService struct {
+	HostKeys        *ssh.HostKeys
 	configManager   *config.ConfigManager
 	credentialStore *store.CredentialStore
 }
@@ -96,18 +97,13 @@ func (s *ConnectionService) EnsureConnectionIDs() error {
 // authValue: password for password auth, or key file path for key auth
 // passphrase: passphrase for encrypted keys (optional)
 func (s *ConnectionService) TestConnection(host string, port int, user, authType, authValue, passphrase string) error {
-	sshConfig := &ssh.Config{
-		Host: host,
-		Port: port,
-		User: user,
-	}
+	cfg := SSHLogin(host, port, user, authType, authValue, passphrase)
+	cfg.HostKeys = s.HostKeys
+	return TestSSHLogin(cfg)
+}
 
-	if authType == "key" {
-		sshConfig.KeyPath = authValue
-		sshConfig.Passphrase = passphrase
-	} else {
-		sshConfig.Password = authValue
-	}
+// TestSSHLogin tests the same connection path used by the desktop shell.
+func TestSSHLogin(sshConfig *ssh.Config) error {
 
 	client, err := ssh.NewClient(sshConfig)
 	if err != nil {

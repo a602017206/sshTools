@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"AHaSSHTools/internal/config"
 	"AHaSSHTools/internal/service/jdbcproto"
@@ -51,6 +52,24 @@ func (s *JdbcGatewayService) ConnectDatabase(ctx context.Context, sessionID stri
 	if err != nil {
 		return mapJdbcGatewayError(err)
 	}
+	if cfg.DBType == "h2" {
+		target := strings.TrimPrefix(strings.TrimSpace(cfg.Database), "jdbc:h2:")
+		if target == "" || strings.ContainsAny(target+cfg.Host, ";\r\n\x00") {
+			return fmt.Errorf("H2 数据库不能为空，且不支持在连接地址中附加 JDBC 参数")
+		}
+		if strings.HasPrefix(target, "file:") || strings.HasPrefix(target, "mem:") {
+			if target == "mem:" || target == "file:" {
+				return fmt.Errorf("请指定 H2 内存库名称或本地文件路径")
+			}
+			profile.URLTemplate = "jdbc:h2:{database}"
+			if strings.HasPrefix(target, "file:") {
+				target = strings.TrimSuffix(target, ".mv.db")
+			}
+		} else if strings.HasPrefix(target, "tcp:") || strings.HasPrefix(target, "ssl:") {
+			return fmt.Errorf("请在主机和端口栏填写 H2 服务地址，数据库栏只填服务端库名或路径")
+		}
+		cfg.Database = target
+	}
 	profile, properties := jdbcConnectionProfile(profile, cfg)
 	request := &jdbcproto.OpenSessionRequest{
 		Token:     s.token,
@@ -70,6 +89,58 @@ func (s *JdbcGatewayService) ConnectDatabase(ctx context.Context, sessionID stri
 	}
 	if _, err := s.client.OpenSession(ctx, request); err != nil {
 		return mapJdbcGatewayError(err)
+	}
+	if cfg.QueryDatabase != "" || cfg.QuerySchema != "" {
+		if err := s.initQueryContext(ctx, sessionID, cfg); err != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.CloseDatabase(closeCtx, sessionID)
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *JdbcGatewayService) initQueryContext(ctx context.Context, id string, cfg config.DatabaseConfig) error {
+	if cfg.QueryDatabase != "" {
+		verify := "SELECT current_database()"
+		if !usesPostgresDatabaseSession(cfg.DBType) {
+			if _, err := s.ExecuteQuery(ctx, id, SQLFilePreamble(cfg.DBType, cfg.QueryDatabase, "")); err != nil {
+				return fmt.Errorf("切换查询数据库 %q 失败: %w", cfg.QueryDatabase, err)
+			}
+			verify = "SELECT DATABASE()"
+		}
+		result, err := s.ExecuteQuery(ctx, id, verify)
+		if err != nil {
+			return fmt.Errorf("验证查询数据库失败: %w", err)
+		}
+		if len(result.Rows) != 1 || len(result.Rows[0]) != 1 || result.Rows[0][0] != cfg.QueryDatabase {
+			return fmt.Errorf("未能切换到数据库 %q，未执行 SQL", cfg.QueryDatabase)
+		}
+		return nil
+	}
+	preamble := SQLFilePreamble(cfg.DBType, cfg.Database, cfg.QuerySchema)
+	if _, err := s.ExecuteQuery(ctx, id, preamble); err != nil {
+		return fmt.Errorf("设置查询 Schema %q 失败: %w", cfg.QuerySchema, err)
+	}
+	if cfg.DBType == "h2" {
+		result, err := s.ExecuteQuery(ctx, id, "SELECT CURRENT_SCHEMA")
+		if err != nil {
+			return err
+		}
+		if len(result.Rows) != 1 || len(result.Rows[0]) != 1 || result.Rows[0][0] != cfg.QuerySchema {
+			return fmt.Errorf("H2 未能切换到 Schema %q，未执行 SQL", cfg.QuerySchema)
+		}
+		return nil
+	}
+	// SET search_path 可能接受不存在或不可访问的模式，执行用户 SQL 前核对实际上下文。
+	result, err := s.ExecuteQuery(ctx, id, "SELECT current_database(), current_schema()")
+	if err != nil {
+		return fmt.Errorf("验证查询库和 Schema 失败: %w", err)
+	}
+	if len(result.Rows) != 1 || len(result.Rows[0]) != 2 || result.Rows[0][1] != cfg.QuerySchema ||
+		(cfg.Database != "" && result.Rows[0][0] != cfg.Database) {
+		return fmt.Errorf("未能切换到数据库 %q 的 Schema %q，请检查名称和访问权限，未执行 SQL", cfg.Database, cfg.QuerySchema)
 	}
 	return nil
 }

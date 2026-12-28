@@ -101,7 +101,15 @@ func (ds *DatabaseService) ExecuteSQLFile(ctx context.Context, req SQLFileReques
 	}
 
 	dialect := session.Config.DBType
-	if preamble := SQLFilePreamble(dialect, req.Database, req.Schema); preamble != "" {
+	if ds.gateway != nil && usesPostgresDatabaseSession(dialect) && (req.Database != "" || req.Schema != "") {
+		// 进度事件仍用父会话标识。文件内语句共享独立连接，避免修改父连接搜索路径。
+		id, openErr := ds.OpenQuerySession(req.SessionID, req.Database, req.Schema)
+		if openErr != nil {
+			return finish(openErr)
+		}
+		defer ds.CloseDatabase(id)
+		req.SessionID = id
+	} else if preamble := SQLFilePreamble(dialect, req.Database, req.Schema); preamble != "" {
 		if _, err := ds.executeSQLFileStatement(ctx, req.SessionID, preamble); err != nil {
 			current.FailedSQL = truncateSQLPreview(preamble)
 			return finish(err)

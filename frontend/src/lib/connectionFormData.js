@@ -54,6 +54,7 @@ export function createClonedConnectionFormData(source, date = new Date(), creden
     dbType: source.dbType || metadata.db_type || 'mysql',
     driverProfileID: source.driverProfileID || metadata.driver_profile_id || '',
     database: source.database || metadata.database || '',
+    ...((source.dbType || metadata.db_type) === 'mongodb' ? { mongoAuthSource: source.mongoAuthSource || metadata.mongo_auth_source || 'admin' } : {}),
     oracleConnectionMode: source.oracleConnectionMode || (metadata.oracle_connection_mode === 'sid' ? 'sid' : 'service'),
     sqlServerInstanceName: source.sqlServerInstanceName || metadata.sqlserver_instance_name || '',
     type: source.type || 'ssh',

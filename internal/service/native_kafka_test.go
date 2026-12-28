@@ -74,3 +74,13 @@ type fakeKafkaNativeClientFactory struct{ client KafkaNativeClient }
 func (f *fakeKafkaNativeClientFactory) New(context.Context, NativeDatabaseConfig) (KafkaNativeClient, error) {
 	return f.client, nil
 }
+
+func TestKafkaRejectsIncompleteCredentials(t *testing.T) {
+	for _, cfg := range []NativeDatabaseConfig{{User: "workbench"}, {Password: "temporary"}} {
+		client, err := (kafkaFranzClientFactory{}).New(context.Background(), cfg)
+		if err == nil {
+			client.Close()
+			t.Fatal("认证信息不完整时不能启动无认证客户端")
+		}
+	}
+}

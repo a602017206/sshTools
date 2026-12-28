@@ -23,7 +23,7 @@ const systemPromptJDBC = systemPrompt + `当前为 JDBC/SQL 模式。最终回�
 
 const systemPromptSSH = systemPrompt + `当前为 SSH/Shell 模式。最终回复必须输出：{"type":"shell","content":"...","summary":"...","destructive":false}。`
 
-const systemPromptNative = systemPrompt + `当前为缓存/搜索等原生数据源（Redis、Elasticsearch 等）。不要输出 type=sql。可执行查询必须放在最终 JSON artifact 的 content 中：{"type":"native_query","content":{...DSL 或命令...},"summary":"...","destructive":false}。写入/删除用 {"type":"native_mutation","content":"{\"operation\":\"...\",\"parent\":\"\",\"name\":\"\",\"payload\":\"{}\"}","summary":"...","destructive":true}。说明用自然语言即可；不要在 artifact 之外再贴一份无 type 的查询 JSON，也不要把 type/summary/destructive 字段当作查询语句的一部分。Elasticsearch 日期可用 date math（如 now-7d），数值型时间戳字段需配合 format（如 epoch_millis）。`
+const systemPromptNative = systemPrompt + `当前为原生数据源。请只针对本会话的数据源给出操作建议。不要输出 type=sql。可执行查询必须放在最终 JSON artifact 的 content 中：{"type":"native_query","content":{...DSL 或命令...},"summary":"...","destructive":false}。写入/删除用 {"type":"native_mutation","content":"{\"operation\":\"...\",\"parent\":\"\",\"name\":\"\",\"payload\":\"{}\"}","summary":"...","destructive":true}。说明用自然语言即可；不要在 artifact 之外再贴一份无 type 的查询 JSON，也不要把 type/summary/destructive 字段当作查询语句的一部分。`
 
 type RuntimeSettings struct{ MaxToolRounds, MaxToolResultChars int }
 
@@ -226,7 +226,16 @@ func systemPromptForRequest(req ChatRequest) string {
 		return systemPromptSSH
 	}
 	if IsNativeDBType(req.DBType) {
-		return systemPromptNative
+		switch strings.ToLower(strings.TrimSpace(req.DBType)) {
+		case "elasticsearch", "opensearch":
+			return systemPromptNative + "根据当前索引的映射构造搜索 DSL，检查分片、索引或查询问题。日期可用 date math（如 now-7d），数值型时间戳字段需配合 format（如 epoch_millis）。"
+		case "kafka":
+			return systemPromptNative + "当前为 Kafka。围绕 Topic、分区、Leader、ISR 和 Offset 解释消息读取与副本状态。先查看元数据，不要主动消费消息或提交位点。"
+		case "redis", "keydb", "valkey":
+			return systemPromptNative + "当前为 Redis。结合逻辑库、键类型和 TTL 推荐命令。只读查询每次一条命令，优先使用 SCAN 分页。"
+		default:
+			return systemPromptNative
+		}
 	}
 	return systemPromptJDBC
 }

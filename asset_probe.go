@@ -114,7 +114,8 @@ func assetProbeTargetsFromConnections(conns []config.ConnectionConfig) []assetPr
 		if conn.Metadata[AssetWallOnBoardMetaKey] != "true" {
 			continue
 		}
-		if conn.Metadata[AssetWallExcludedMetaKey] == "true" {
+		// 跳板后的主机名只在跳板机一侧解析，看板不从本机直连探测。
+		if conn.Metadata["jump_connection_id"] != "" || conn.Metadata[AssetWallExcludedMetaKey] == "true" {
 			continue
 		}
 		targets = append(targets, assetProbeTarget{id: conn.ID, host: conn.Host, port: conn.Port})

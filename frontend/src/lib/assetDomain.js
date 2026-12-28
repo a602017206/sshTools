@@ -9,7 +9,7 @@ export const ASSET_DOMAINS = [
   { id: 'tunnel', label: '隧道', shortLabel: '隧道' }
 ];
 
-const CACHE_DB_TYPES = new Set(['redis', 'memcached', 'keydb']);
+const CACHE_DB_TYPES = new Set(['redis', 'valkey', 'memcached', 'keydb']);
 const SEARCH_DB_TYPES = new Set(['elasticsearch', 'opensearch']);
 const MQ_DB_TYPES = new Set(['kafka', 'rocketmq', 'rabbitmq']);
 const DATABASE_DB_TYPES = new Set([

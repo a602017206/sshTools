@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher, onDestroy, onMount, tick } from 'svelte';
   import { activeSessionIdStore } from '../stores.js';
+  import SqlLibrary from './SqlLibrary.svelte';
   import { currentEditorSql, splitEditorSql, runSqlBatch } from '../lib/sqlBatch.js';
   import { sqlExecutionMessage, sqlVerb } from '../lib/sqlExecution.js';
   import { COPILOT_APPLY_SQL, COPILOT_EXECUTE_SQL, COPILOT_PEEK_SQL } from '../lib/copilotApply.js';
@@ -21,9 +22,11 @@
   import { getRowContextMenuPosition, shouldCloseRowContextMenu } from '../lib/databaseRowContextMenu.js';
   import { clearWindowSelection, portalToBody } from '../lib/contextMenu.js';
   import { copilotStore } from '../stores/copilot.js';
-  import { isAnalyticalDatabase } from '../lib/jdbcProducts.js';
+  import { isAnalyticalDatabase, usesEditorQuerySession } from '../lib/jdbcProducts.js';
+  import { withObjectSession } from '../lib/databaseObjectSession.js';
   import { displayCell, editRecordCell } from '../lib/databaseRecord.js';
   import TableTransferActions from './TableTransferActions.svelte';
+  import TableFieldSelect from './TableFieldSelect.svelte';
   import DatabaseRecordForm from './DatabaseRecordForm.svelte';
   import DatabaseCellEditor from './DatabaseCellEditor.svelte';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
@@ -38,6 +41,7 @@
 
   const dispatch = createEventDispatcher();
   let editorModule;
+  let editorSessionId;
   let lastBrowseSql = '';
   let sqlEditor;
   let query = '';
@@ -61,6 +65,7 @@
   let errorMessage = '';
   let warningMessage = '';
   let queryHistory = [];
+  let libraryDraft = null;
   let sortState = { key: '', direction: 'desc' };
   let activeMode = 'data';
   $: if (activeMode === 'sql' && !editorModule) editorModule = import('./QuerySqlEditor.svelte');
@@ -126,7 +131,7 @@
     errorMessage = '';
     warningMessage = '';
     try {
-      const result = await executeStatement(sql);
+      const result = await inTableSession(id => executeStatement(sql, id));
       if (disposed) return;
       clearResult();
       resultData = result;
@@ -303,8 +308,37 @@
     gridWrap?.scrollTo(0, 0);
   }
 
-  async function executeStatement(sql) {
-    return JSON.parse(await window.wailsBindings.ExecuteDatabaseQuery(sessionId, sql));
+  async function executeStatement(sql, connectionId = sessionId) {
+    return JSON.parse(await window.wailsBindings.ExecuteDatabaseQuery(connectionId, sql));
+  }
+
+  function inTableSession(run) {
+    return withObjectSession(window.wailsBindings, dbConfig, sessionId, databaseName, schemaName, run);
+  }
+
+  function writeRows(statements) {
+    return inTableSession(async id => {
+      let affected = 0;
+      for (const sql of statements) {
+        const result = await executeStatement(sql, id);
+        affected += Number(result?.affected || 0);
+      }
+      return affected;
+    });
+  }
+
+  async function executeEditorStatement(sql) {
+    if (!usesEditorQuerySession(databaseType, databaseName, schemaName)) return executeStatement(sql);
+    if (!editorSessionId) {
+      const id = await window.wailsBindings.OpenDatabaseQuerySession(sessionId, databaseName, schemaName);
+      if (!id) throw new Error('无法创建独立查询会话');
+      if (disposed) {
+        await window.wailsBindings.CloseDatabase(id);
+        throw new Error('查询页已关闭');
+      }
+      editorSessionId = id;
+    }
+    return executeStatement(sql, editorSessionId);
   }
 
   async function executeQuery(scope = null) {
@@ -332,7 +366,7 @@
         return false;
       }
       batch = { source, current, selected: !!scope?.selected, total: statements.length, entries: [] };
-      for await (const entry of runSqlBatch(statements, executeStatement)) {
+      for await (const entry of runSqlBatch(statements, executeEditorStatement)) {
         if (disposed) return false;
         if (!entry.error) addToHistory(entry.sql);
         // 多结果中的任何一页都可能是其他表或写入前的快照。
@@ -526,13 +560,11 @@
     }
     isMutating = true;
     try {
-      for (const statement of statements) {
-        await window.wailsBindings.ExecuteDatabaseQuery(sessionId, statement);
-      }
+      const affected = await writeRows(statements);
       editedCells = {};
       bulkUpdateOpen = false;
       await refreshTableData(currentPage);
-      warningMessage = `批量更新完成：已更新 ${statements.length} 条记录。`;
+      warningMessage = `批量更新完成：已更新 ${affected} 条记录。`;
     } catch (error) {
       errorMessage = `批量更新失败: ${formatConnectionError(error, '未知错误')}`;
     } finally {
@@ -546,11 +578,7 @@
     if (!statements.length) return;
     isMutating = true;
     try {
-      let affected = 0;
-      for (const sql of statements) {
-        const result = JSON.parse(await window.wailsBindings.ExecuteDatabaseQuery(sessionId, sql));
-        affected += Number(result?.affected || 0);
-      }
+      const affected = await writeRows(statements);
       await refreshTableData(currentPage);
       warningMessage = affected > 0
         ? `删除结果：已删除 ${affected} 条记录。`
@@ -580,7 +608,7 @@
     }
     isMutating = true;
     try {
-      for (const statement of statements) await window.wailsBindings.ExecuteDatabaseQuery(sessionId, statement);
+      await writeRows(statements);
       editedCells = {};
       await refreshTableData(currentPage);
     } catch (error) {
@@ -646,6 +674,9 @@
 
     return () => {
       disposed = true;
+      if (editorSessionId) {
+        window.wailsBindings.CloseDatabase(editorSessionId).catch(error => console.warn('关闭独立查询会话失败', error));
+      }
       window.removeEventListener(COPILOT_APPLY_SQL, handleApplySql);
       window.removeEventListener(COPILOT_PEEK_SQL, handlePeekSql, true);
       window.removeEventListener(COPILOT_EXECUTE_SQL, handleExecuteSql, true);
@@ -733,6 +764,8 @@
       <button type="button" class="table-workspace__tool" title="格式化选区或全部 SQL（Ctrl / ⌘ + Shift + F）" on:click={() => sqlEditor?.format()} disabled={!sqlEditor || isLoading || !query.trim()}>格式化 SQL</button>
       <button type="button" class="table-workspace__tool" title="显示补全候选（Ctrl + 空格）" on:click={() => sqlEditor?.complete()} disabled={!sqlEditor}>补全</button>
     {/if}
+    <button type="button" class="table-workspace__tool" title="模板、收藏和本页历史" disabled={isLoading || isMutating}
+      on:click={() => libraryDraft = sqlEditor?.executionScope().text ?? query}>查询库</button>
     <button type="button" class="table-workspace__tool" title="新建查询" on:click={openQuery}>新建查询</button>
     {#if tableName}
       <button type="button" class="table-workspace__tool" title="重新加载当前页" on:click={() => refreshTableData(currentPage)} disabled={isLoading || isMutating}>刷新</button>
@@ -795,9 +828,8 @@
                     <option value="OR">OR</option>
                   </select>
                 {/if}
-                <select aria-label="筛选字段" value={rule.field} on:change={(event) => updateFilterRule(index, { field: event.currentTarget.value })} disabled={!availableColumns.length}>
-                  {#each availableColumns as column}<option value={column}>{column}</option>{/each}
-                </select>
+                <TableFieldSelect label="筛选字段" value={rule.field} columns={availableColumns}
+                  metadata={browsingTable ? columnMetadata : {}} onSelect={field => updateFilterRule(index, { field })} />
                 <select aria-label="比较方式" value={rule.operation} on:change={(event) => updateFilterOperation(index, event.currentTarget.value)}>
                   {#each tableFilterOperations as operation}<option value={operation.value}>{operation.label}</option>{/each}
                 </select>
@@ -829,9 +861,8 @@
             {#each sortRules as rule, index}
               <div class="table-workspace__sort-rule">
                 <span>ORDER BY</span>
-                <select aria-label="排序字段" value={rule.field} on:change={(event) => updateSortRule(index, { field: event.currentTarget.value })} disabled={!availableColumns.length}>
-                  {#each availableColumns as column}<option value={column}>{column}</option>{/each}
-                </select>
+                <TableFieldSelect label="排序字段" value={rule.field} columns={availableColumns}
+                  metadata={browsingTable ? columnMetadata : {}} onSelect={field => updateSortRule(index, { field })} />
                 <select aria-label="排序方向" value={rule.direction} on:change={(event) => updateSortRule(index, { direction: event.currentTarget.value })}>
                   <option value="ASC">升序</option>
                   <option value="DESC">降序</option>
@@ -865,13 +896,22 @@
     </section>
   {/if}
 
+  {#if libraryDraft !== null}
+    <SqlLibrary scope={{asset: dbConfig?.id, type: databaseType, database: databaseName, schema: schemaName,
+        context: databaseContext, table: tableName ? titleName : '', browse: tableName ? buildBrowseQuery(1) : ''}}
+      draft={libraryDraft} history={queryHistory} onClose={() => libraryDraft = null}
+      onOpen={initialQuery => {
+        libraryDraft = null;
+        dispatch('database:new-query', { sessionId, databaseName, schemaName, initialQuery });
+      }}/>
+  {/if}
   {#if batch?.total > 1}
     <div class="table-workspace__batch">
       <nav aria-label="SQL 执行结果" bind:this={resultTabs}>
         {#each batch.entries as entry, index}
           <button type="button" title={entry.sql} aria-pressed={resultIndex === index}
             class:failed={entry.error} disabled={isLoading || !!cellEditor} on:click={() => showResult(index)}>
-            结果 {index + 1} · {entry.verb}{entry.error ? ' 失败' : ''}
+            结果 {index + 1} · {entry.verb}{entry.error ? ' 失败' : ''} · {entry.elapsed} ms
           </button>
         {/each}
       </nav>
@@ -1064,12 +1104,11 @@
       <form class="table-workspace__bulk-panel" on:submit|preventDefault={applyBulkUpdate}>
         <h2>批量修改字段</h2>
         <p>将选中的 {selectionCount} 行同一字段更新为新值。</p>
-        <label>
+        <div class="table-workspace__bulk-field">
           <span>字段</span>
-          <select bind:value={bulkUpdateColumn} disabled={!availableColumns.length}>
-            {#each availableColumns as column}<option value={column}>{column}</option>{/each}
-          </select>
-        </label>
+          <TableFieldSelect label="批量更新字段" value={bulkUpdateColumn} columns={availableColumns}
+            metadata={columnMetadata} onSelect={field => bulkUpdateColumn = field} />
+        </div>
         <label>
           <span>新值</span>
           <input bind:value={bulkUpdateValue} placeholder="留空表示写入空字符串" />
@@ -1206,7 +1245,7 @@
   .table-workspace__status > * { flex-shrink: 0; }
   .table-workspace__status > .table-workspace__status-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
   @media (max-width: 900px) { .table-workspace__content { grid-template-columns: 1fr; } .table-workspace__details { display: none; } .table-workspace__header { padding: 0 12px; gap: 8px; } .table-workspace__identity { min-width: 0; } .table-workspace__header-meta { display: none; } .table-workspace__filter-rule { grid-template-columns: 64px minmax(100px, 1fr) 110px minmax(130px, 2fr) 28px; } }
-  @media (max-width: 640px) { .table-workspace__toolbar-title { display: none; } .table-workspace__filter { width: 190px; } .table-workspace__filter-rule { grid-template-columns: 1fr 1fr 28px; } .table-workspace__filter-rule > :first-child { grid-column: 1; } .table-workspace__filter-rule > :nth-child(2) { grid-column: 2; } .table-workspace__filter-rule > :nth-child(3) { grid-column: 1; } .table-workspace__filter-rule > :nth-child(4) { grid-column: 2; } .table-workspace__filter-rule > :last-child { grid-column: 3; grid-row: 1 / span 2; } .table-workspace__sort-rule { grid-template-columns: 1fr 1fr 28px; } }
+  @media (max-width: 640px) { .table-workspace__toolbar-title { display: none; } .table-workspace__filter { width: 190px; } }
 
   /* 查询台账：让上下文、操作与数据承担明确的层级。 */
   .table-workspace { container: table-panel / inline-size; }
@@ -1280,8 +1319,8 @@
   .table-workspace__bulk-panel { position: relative; width: min(420px, calc(100vw - 32px)); padding: 18px; display: grid; gap: 12px; border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-primary); box-shadow: var(--shadow-lg); }
   .table-workspace__bulk-panel h2 { margin: 0; font-size: 15px; }
   .table-workspace__bulk-panel p { margin: 0; color: var(--text-secondary); font-size: 12px; }
-  .table-workspace__bulk-panel label { display: grid; gap: 6px; font-size: 12px; color: var(--text-secondary); }
-  .table-workspace__bulk-panel select, .table-workspace__bulk-panel input { min-height: 32px; padding: 6px 8px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-secondary); color: var(--text-primary); font-size: 13px; }
+  .table-workspace__bulk-field, .table-workspace__bulk-panel label { display: grid; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+  .table-workspace__bulk-panel input { min-height: 32px; padding: 6px 8px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-secondary); color: var(--text-primary); font-size: 13px; }
   .table-workspace__bulk-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .table-workspace__bulk-actions button { min-height: 30px; padding: 0 12px; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-secondary); cursor: pointer; font-size: 12px; }
   .table-workspace__bulk-actions button[type="submit"] { border-color: #1687d4; background: #1687d4; color: #fff; }
@@ -1301,6 +1340,9 @@
     .table-workspace__identity { min-width: 0; }
   }
   @container table-panel (max-width: 660px) {
+    .table-workspace__filter-rule { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; }
+    .table-workspace__filter-rule > :last-child { grid-column: 3; grid-row: 1 / span 2; }
+    .table-workspace__sort-rule { grid-template-columns: 64px minmax(0, 1fr) 76px 28px; }
     .table-workspace__header { gap: 8px; flex-wrap: wrap; padding: 6px 10px; flex: none; }
     .table-workspace__modes { min-height: 34px; }
     .table-workspace__query-strip { gap: 4px; padding-inline: 10px; }

@@ -13,16 +13,47 @@ const storeInstance = {
   subscribe,
   set,
 
+  // 即使 SSH 会话断开、文件面板卸载也要接收最后一次进度。
+  recordProgress: (progress) => {
+    const id = progress?.transfer_id || progress?.transferId;
+    if (!id) return;
+    const transfer = {
+      id,
+      filename: progress.filename || progress.fileName || '未命名文件',
+      bytesSent: progress.bytes_sent ?? progress.bytesSent ?? 0,
+      totalBytes: progress.total_bytes ?? progress.totalBytes ?? 0,
+      resumedAt: progress.resumed_at ?? 0,
+      percentage: progress.percentage ?? 0,
+      speed: progress.speed ?? 0,
+      status: progress.status || 'running',
+      error: progress.error || '',
+    };
+    update(state => {
+      const existing = state.transfers.find(t => t.id === id);
+      if (existing && existing.status !== 'running') return state;
+      const transfers = existing
+        ? state.transfers.map(t => t.id === id ? transfer : t)
+        : [transfer, ...state.transfers];
+      let history = 0;
+      return {
+        ...state,
+        activeTab: transfer.status === 'paused' ? 'history'
+          : !existing && transfer.status === 'running' ? 'active' : state.activeTab,
+        transfers: transfers.filter(t => t.status === 'running' || t.status === 'paused' || ++history <= state.maxHistory),
+      };
+    });
+  },
+
   // Add a new transfer
   addTransfer: (transfer) =>
     update((state) => {
-      const completed = state.transfers.filter(t => t.status !== 'running');
+      const completed = state.transfers.filter(t => t.status !== 'running' && t.status !== 'paused');
       let transfers = state.transfers;
 
       if (completed.length >= state.maxHistory) {
         const toRemove = completed.length - state.maxHistory + 1;
         const completedIds = completed
-          .slice(0, toRemove)
+          .slice(-toRemove)
           .map(t => t.id);
         transfers = state.transfers.filter(t => !completedIds.includes(t.id));
       }
@@ -62,7 +93,7 @@ const storeInstance = {
   clearCompleted: () =>
     update((state) => ({
       ...state,
-      transfers: state.transfers.filter(t => t.status === 'running'),
+      transfers: state.transfers.filter(t => t.status === 'running' || t.status === 'paused'),
     })),
 
   // Clear all transfers

@@ -1,0 +1,11 @@
+services:
+  probe:
+    image: alpine:3.22
+    entrypoint: ["/bin/sh", "-c", "echo qa-stdout && echo qa-stderr >&2 && exec sleep 3600"]
+    volumes: ["probe:/data"]
+  tty:
+    image: alpine:3.22
+    tty: true
+    entrypoint: ["/bin/sh", "-c", "echo '终端日志 tty-log' && exec sleep 3600"]
+volumes:
+  probe: {}

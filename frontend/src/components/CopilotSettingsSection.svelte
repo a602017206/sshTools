@@ -166,14 +166,14 @@
   }
 </script>
 
-<div class="space-y-6">
+<div class="copilot-settings space-y-6">
   <div class="rounded-xl border border-slate-200 dark:border-slate-700 p-4 bg-slate-50/70 dark:bg-slate-900/50 space-y-4">
-    <div class="flex items-start justify-between gap-3">
+    <div class="space-y-3">
       <div>
         <div class="text-sm font-semibold text-slate-900 dark:text-slate-100">模型服务商</div>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">先添加服务商，再在下面挂多个可切换的模型。对话里会记住上次选用的模型。</p>
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">每个服务商可添加多个模型。对话会记住上次选用的模型。</p>
       </div>
-      <div class="flex flex-wrap justify-end gap-1.5">
+      <div class="flex flex-wrap gap-2">
         {#each COPILOT_PROVIDER_PRESETS as preset}
           <button
             type="button"
@@ -227,7 +227,7 @@
             class="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-sm"
           />
         </label>
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs text-slate-500 dark:text-slate-400">
             {providerHasKey[provider.id] ? '已保存密钥' : (provider.kind === 'ollama' ? '本地模型可不填密钥' : '尚未保存密钥')}
           </span>
@@ -254,7 +254,7 @@
         {/if}
 
         <div class="space-y-2">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="text-xs font-semibold text-slate-700 dark:text-slate-200">模型</div>
             <div class="flex items-center gap-2">
               <button
@@ -303,7 +303,7 @@
             <p class="text-[11px] text-slate-500">接口返回的模型都已加入。</p>
           {/if}
           {#each provider.models || [] as model (model.id)}
-            <div class="grid grid-cols-[1fr_1fr_auto] gap-2 items-end">
+            <div class="model-row">
               <label class="space-y-1 block">
                 <div class="text-[11px] text-slate-500">显示名</div>
                 <input
@@ -348,3 +348,18 @@
     </div>
   </div>
 </div>
+
+<style>
+  .copilot-settings { overflow-wrap: anywhere; }
+  .copilot-settings label { min-width: 0; }
+  .copilot-settings button { white-space: nowrap; min-height: 30px; }
+  .copilot-settings .flex { flex-wrap: wrap; }
+  .model-row + .model-row { margin-top: 12px; }
+  .model-row { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)) auto; gap: 10px; align-items: end; }
+  @container (max-width: 540px) {
+    .copilot-settings .grid, .model-row { grid-template-columns: minmax(0,1fr); }
+    .model-row { border-top: 1px solid var(--border-primary); padding-top: 12px; }
+    .model-row button { justify-self: end; }
+    .copilot-settings select { flex-basis: 100%; }
+  }
+</style>

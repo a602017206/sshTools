@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"golang.org/x/net/proxy"
+)
+
+var keyNumber atomic.Int32
+
+func qaKey(_ context.Context, opt runtime.OpenDialogOptions) (string, error) {
+	if opt.Title != "选择 SSH 私钥文件" {
+		return "", fmt.Errorf("意外的文件选择 %s", opt.Title)
+	}
+	if os.Getenv("QA_RESILIENCE") == "1" {
+		return filepath.Join(os.Getenv("QA_DIR"), "protected"), nil
+	}
+	switch keyNumber.Add(1) {
+	case 1:
+		return filepath.Join(os.Getenv("QA_DIR"), "linux"), nil
+	case 2:
+		return filepath.Join(os.Getenv("QA_DIR"), "engine"), nil
+	}
+	return "", fmt.Errorf("超出预定选择次数")
+}
+func homePath(name string) string { return filepath.Join(os.Getenv("HOME"), name) }
+func qaFiles(context.Context, runtime.OpenDialogOptions) ([]string, error) {
+	if os.Getenv("QA_RESILIENCE") == "1" {
+		return []string{homePath("大文件.bin")}, nil
+	}
+	return []string{homePath("上传 file.txt"), homePath("blob.bin")}, nil
+}
+func qaDirectory(_ context.Context, opt runtime.OpenDialogOptions) (string, error) {
+	switch opt.Title {
+	case "选择要上传的文件夹":
+		return homePath("folder"), nil
+	case "选择下载目录":
+		return homePath("out"), nil
+	}
+	return "", fmt.Errorf("意外的目录选择 %s", opt.Title)
+}
+func qaExport(_ context.Context, opt runtime.SaveDialogOptions) (string, error) {
+	if opt.Title != "导出会话日志" {
+		return "", fmt.Errorf("意外的导出 %s", opt.Title)
+	}
+	return homePath("session.log"), nil
+}
+
+func qaSSH(ctx context.Context, cfg map[string]string) {
+	if os.Getenv("QA_RESILIENCE") == "1" {
+		setupLink(ctx, cfg)
+		return
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "host-ok") }))
+	cfg["BACK"] = strings.TrimPrefix(server.URL, "http://127.0.0.1:")
+	var held []net.Listener
+	for _, k := range []string{"BLOCKED", "LOCAL", "SOCKS", "RETURN", "OFFLINE"} {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		cfg[k] = strings.Split(ln.Addr().String(), ":")[1]
+		held = append(held, ln)
+	}
+	for _, ln := range held[1:] {
+		ln.Close()
+	}
+	runtime.EventsOn(ctx, "qa-check", func(args ...interface{}) {
+		result := "ok"
+		defer func() { runtime.EventsEmit(ctx, "qa-checked", result) }()
+		action := args[0].(string)
+		if action == "release" {
+			held[0].Close()
+			return
+		}
+		for _, key := range []string{"LOCAL", "SOCKS", "RETURN", "BLOCKED"} {
+			addr := "127.0.0.1:" + cfg[key]
+			dialer := &net.Dialer{Timeout: 2 * time.Second}
+			if action == "down" || action == "paused" && key == "LOCAL" {
+				c, e := dialer.Dial("tcp", addr)
+				if e == nil {
+					c.Close()
+					result = key + " 仍监听"
+					return
+				}
+				continue
+			}
+			tr := &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true}
+			want := "remote-ok"
+			if key == "RETURN" {
+				want = "host-ok"
+			}
+			if key == "SOCKS" {
+				d, e := proxy.SOCKS5("tcp", addr, nil, dialer)
+				if e != nil {
+					result = e.Error()
+					return
+				}
+				tr.DialContext = d.(proxy.ContextDialer).DialContext
+				addr = "127.0.0.1:18321"
+			}
+			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+			res, e := client.Get("http://" + addr + "/")
+			if e != nil {
+				result = key + " " + e.Error()
+				return
+			}
+			b, e := io.ReadAll(io.LimitReader(res.Body, 100))
+			res.Body.Close()
+			if e != nil || strings.TrimSpace(string(b)) != want {
+				result = key + " 收到的标记不正确"
+				return
+			}
+		}
+	})
+}
+func init() { setupTest = qaSSH }

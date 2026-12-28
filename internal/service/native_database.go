@@ -13,6 +13,9 @@ type NativeDatabaseType string
 
 const (
 	NativeDatabaseTypeRedis         NativeDatabaseType = "redis"
+	NativeDatabaseTypeValkey        NativeDatabaseType = "valkey"
+	NativeDatabaseTypeKeyDB         NativeDatabaseType = "keydb"
+	NativeDatabaseTypeOpenSearch    NativeDatabaseType = "opensearch"
 	NativeDatabaseTypeMongoDB       NativeDatabaseType = "mongodb"
 	NativeDatabaseTypeElasticsearch NativeDatabaseType = "elasticsearch"
 	NativeDatabaseTypeMemcached     NativeDatabaseType = "memcached"
@@ -47,8 +50,9 @@ type NativeDatabaseConfig struct {
 }
 
 type NativeResource struct {
-	Kind NativeResourceKind `json:"kind"`
-	Name string             `json:"name"`
+	Kind    NativeResourceKind `json:"kind"`
+	Name    string             `json:"name"`
+	KeyType string             `json:"keyType,omitempty"`
 }
 
 // NativeResourcePage is one SCAN / list page for native child resources.
@@ -289,6 +293,12 @@ func (s *NativeDatabaseService) session(sessionID string) (*NativeDatabaseSessio
 
 func nativeDatabaseTypeName(databaseType NativeDatabaseType) string {
 	switch databaseType {
+	case NativeDatabaseTypeKeyDB:
+		return "KeyDB"
+	case NativeDatabaseTypeValkey:
+		return "Valkey"
+	case NativeDatabaseTypeOpenSearch:
+		return "OpenSearch"
 	case NativeDatabaseTypeRedis:
 		return "Redis"
 	case NativeDatabaseTypeMongoDB:

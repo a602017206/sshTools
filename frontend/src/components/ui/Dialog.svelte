@@ -4,13 +4,14 @@
   export let isOpen = false;
   export let onClose = () => {};
   export let title = '';
-  export let size = 'md'; // sm, md, lg, xl
+  export let size = 'md'; // sm, md, lg, xl, settings
 
   const sizeClasses = {
     sm: 'max-w-sm',
     md: 'max-w-md',
     lg: 'max-w-2xl',
-    xl: 'max-w-5xl'
+    xl: 'max-w-5xl',
+    settings: 'max-w-none'
   };
 
   $: dialogWidthClass = sizeClasses[size] || sizeClasses.md;
@@ -62,7 +63,7 @@
 
 {#if isOpen}
   <div
-    class="ops-dialog-root"
+    class="ops-dialog-root" class:settings={size === 'settings'}
     use:mountPortal
     role="dialog"
     aria-modal="true"
@@ -78,6 +79,7 @@
     <div class={`ops-modal-panel ops-dialog-panel ${dialogWidthClass}`}>
       <div class="ops-dialog-header">
         <h2>{title}</h2>
+        <slot name="navigation" />
         <button
           type="button"
           on:click={onClose}
@@ -156,5 +158,14 @@
     flex: 1;
     overflow-y: auto;
     padding: 1.25rem;
+  }
+
+  .ops-dialog-root.settings { padding: clamp(8px, 3vh, 32px) clamp(8px, 2vw, 32px); }
+  .settings .ops-dialog-panel { max-width: 1120px; height: min(100%, 820px); max-height: 100%; }
+  .settings .ops-dialog-header { padding: 0 18px; min-height: 56px; flex-wrap: wrap; gap: 0 12px; }
+  .settings .ops-dialog-header h2 { font-size: 15px; font-weight: 700; }
+  .settings .ops-dialog-body { padding: 0; overflow: hidden; min-height: 0; }
+  @media (max-width: 720px) {
+    .settings .ops-dialog-header { padding: 4px 12px 0; }
   }
 </style>

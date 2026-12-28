@@ -63,3 +63,12 @@ func TestJDBCClosedOracleConnectionIsStaleSession(t *testing.T) {
 		t.Fatal("SQL syntax errors must not trigger session reconnect")
 	}
 }
+
+func TestJDBCOperatorMismatchIsQueryError(t *testing.T) {
+	const message = "rpc error: code = Unknown desc = ERROR: operator does not exist: integer ~~ unknown"
+	var jdbcErr *JDBCError
+	err := MapJDBCAgentError(message)
+	if !errors.As(err, &jdbcErr) || jdbcErr.Code != JDBCErrorQueryFailed || jdbcErr.Message != message {
+		t.Fatalf("操作符错误应保留数据库原始信息并归类为查询失败，实际 %v", err)
+	}
+}

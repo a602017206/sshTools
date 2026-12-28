@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"time"
 
 	"AHaSSHTools/internal/api/handlers"
 	"AHaSSHTools/internal/api/websocket"
 	"AHaSSHTools/internal/service"
+	"AHaSSHTools/internal/ssh"
 	"github.com/gin-gonic/gin"
 )
 
@@ -38,6 +40,17 @@ func NewServer(services *Services, port int) *Server {
 // host. Passing "127.0.0.1" restricts the server to loopback, which is what
 // the embedded mobile build uses so the API is never exposed to the LAN.
 func NewServerWithHost(services *Services, host string, port int) *Server {
+	// 移动端与 API 没有 Wails 确认弹窗，独立记录首次所见密钥，后续变化拒绝连接。
+	// 与桌面人工确认的指纹分目录，避免跨端影响桌面信任。
+	if base, err := ssh.UserDataDir(); err == nil {
+		keys := &ssh.HostKeys{Dir: filepath.Join(base, "api-host-keys"), Confirm: func(p ssh.HostPrompt) bool { return p.Previous == "" }}
+		if services.Connection != nil && services.Connection.HostKeys == nil {
+			services.Connection.HostKeys = keys
+		}
+		if services.Session != nil && services.Session.HostKeys == nil {
+			services.Session.HostKeys = keys
+		}
+	}
 	// Set Gin to release mode
 	gin.SetMode(gin.ReleaseMode)
 

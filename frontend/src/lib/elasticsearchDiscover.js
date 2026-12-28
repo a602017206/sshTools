@@ -64,12 +64,17 @@ export function emptyDiscoverView() {
 
 // 列选择只影响本地展示，不应让已有结果失效。
 export function discoverConditions(text, range, timeField, size, view) {
-  return JSON.stringify([text, range, timeField, size, view.filters, view.timeline, view.terms]);
+  return JSON.stringify([text, range, timeField, size, view.filters, view.timeline, view.terms, view.search, view.byId]);
 }
 
 export function buildDiscoverRequest(text, from, size, time, view) {
   const request = prepareElasticsearchPage(text, from, size, time);
   const filter = [], excluded = [];
+  if (view.search?.trim()) {
+    filter.push(view.byId
+      ? { ids: { values: [view.search] } }
+      : { multi_match: { query: view.search.trim(), lenient: true } });
+  }
   for (const item of view.filters) {
     (['not', 'missing'].includes(item.op) ? excluded : filter).push(filterClause(item));
   }
@@ -139,10 +144,40 @@ export function savedSearch(name, draft) {
   if (typeof name !== 'string' || !name.trim() || name.length > 64) throw new Error('查询名称应为 1 至 64 个字符');
   if (typeof text !== 'string' || !['', '15m', '1h', '24h', '7d'].includes(range) ||
     typeof timeField !== 'string' || ![10, 20, 50, 100].includes(size) ||
+    (view?.search != null && typeof view.search !== 'string') || (view?.byId != null && typeof view.byId !== 'boolean') ||
     !Array.isArray(view?.filters) || !Array.isArray(view.columns) || view.columns.length > 8 || view.columns.some(c => typeof c !== 'string') ||
     [view.timeline, view.terms, view.termsType].some(v => typeof v !== 'string')) {
     throw new Error('无法读取查询配置');
   }
   buildDiscoverRequest(text, 0, size, { range, field: timeField }, view);
   return { name: name.trim(), text, range, timeField, size, view };
+}
+
+// 数组和未映射对象只展示原值，避免对嵌套文档构造错误的 term 条件。
+export function documentRows(document, fields) {
+  const mapping = new Map(fields.filter(f => f.source).map(f => [f.name, f]));
+  const rows = [];
+  function visit(obj, prefix) {
+    for (const [key, value] of Object.entries(obj)) {
+      const name = prefix + key;
+      const scalar = value !== null && (typeof value !== 'object' || value instanceof LosslessNumber);
+      if (!scalar && value && !Array.isArray(value) && Object.keys(value).length) {
+        visit(value, name + '.');
+        continue;
+      }
+      const field = mapping.get(name);
+      const text = typeof value === 'string' ? value : stringify(value);
+      const ops = scalar && text && field?.filterable
+        ? field.ops.filter(op => ['eq', 'not', 'match'].includes(op)) : [];
+      rows.push({ name, text, type: field?.type || '', ops });
+    }
+  }
+  visit(document, '');
+  return rows;
+}
+
+export function searchPage(hits, query) {
+  const needle = query.trim().toLowerCase();
+  return needle ? hits.filter(hit => String(hit.id).toLowerCase().includes(needle)
+    || stringify(hit.document).toLowerCase().includes(needle)) : hits;
 }

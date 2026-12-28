@@ -130,3 +130,32 @@ func equalStringSlices(left, right []string) bool {
 	}
 	return true
 }
+
+type promptInput struct{ strings.Builder }
+
+func (p *promptInput) Close() error { return nil }
+
+func TestCWDTrackingFollowsOriginalSession(t *testing.T) {
+	sm := NewSessionManager()
+	first, second := &promptInput{}, &promptInput{}
+	original := newManagedSSHSession("same", nil, &Session{stdin: first})
+	sm.sessions[original.ID] = original
+	if err := sm.CloseSession(original.ID); err != nil {
+		t.Fatal(err)
+	}
+	replacement := newManagedSSHSession("same", nil, &Session{stdin: second})
+	sm.sessions[replacement.ID] = replacement
+	defer sm.CloseAllSessions()
+	if err := original.SetupCWDTracking(); err != nil {
+		t.Fatal(err)
+	}
+	if first.Len() != 0 || second.Len() != 0 {
+		t.Fatal("已关闭的会话不能再发送目录命令")
+	}
+	if err := replacement.SetupCWDTracking(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(second.String(), "PROMPT_COMMAND") || !strings.Contains(second.String(), "CWD:") {
+		t.Fatalf("缺少目录跟踪命令 %q", second.String())
+	}
+}

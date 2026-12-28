@@ -113,7 +113,7 @@
   }
 
   // Transfer progress unsubscribers
-  let progressUnsubscribers = [];
+  const progressUnsubscribers = new Set();
   let sessionProgressSession = null;
 
   // Context menu state
@@ -298,6 +298,7 @@
     ];
   })();
   
+  let directoryRequest = 0;
   async function loadDirectory(path) {
     if (!$activeSessionIdStore || !isSessionConnected) return;
 
@@ -305,21 +306,25 @@
       return;
     }
 
+    const request = ++directoryRequest;
+    const sessionId = $activeSessionIdStore;
     isLoading = true;
     error = null;
 
     try {
-      const fileList = await ListFiles($activeSessionIdStore, path);
+      const fileList = await ListFiles(sessionId, path);
+      if (request !== directoryRequest || sessionId !== $activeSessionIdStore) return;
       files = fileList || [];
       selectedFiles = path === currentPath ? reconcileSelection(files, selectedFiles) : new Set();
       if (!selectedFiles.has(selectionAnchor)) selectionAnchor = null;
       setSessionPath($activeSessionIdStore, path);
       currentPath = path;
     } catch (err) {
+      if (request !== directoryRequest || sessionId !== $activeSessionIdStore) return;
       console.error('Failed to load directory:', err);
       error = err.message || '加载目录失败';
     } finally {
-      isLoading = false;
+      if (request === directoryRequest) isLoading = false;
     }
   }
 
@@ -357,7 +362,6 @@
         console.error('Cancel transfer failed:', err);
       }
     }
-    uploadStore.cancelTransfer(transfer.id);
   }
 
   function handleCancelCancelUpload() {
@@ -395,6 +399,7 @@
   }
 
   async function uploadLocalPaths(localPaths, destPath = currentPath) {
+    const uploadSession = $activeSessionIdStore;
     const paths = normalizeDroppedFilePaths(localPaths);
     const remotePath = destPath || currentPath;
     if (!canUploadDroppedFiles({
@@ -410,7 +415,7 @@
 
     const remoteIndex = await buildRemoteIndex(items, async (relDir) => {
       const dirPath = relDir ? joinRemotePath(remotePath, relDir) : remotePath;
-      return await ListFiles($activeSessionIdStore, dirPath) || [];
+      return await ListFiles(uploadSession, dirPath) || [];
     });
 
     const plan = await resolveUploadConflicts(items, remoteIndex, {
@@ -420,11 +425,11 @@
     if (plan.items.length === 0) return;
 
     for (const rel of plan.deleteRemote) {
-      await DeleteFiles($activeSessionIdStore, [joinRemotePath(remotePath, rel)]);
+      await DeleteFiles(uploadSession, [joinRemotePath(remotePath, rel)]);
     }
 
-    await UploadExpandedItems(
-      $activeSessionIdStore,
+    const ids = await UploadExpandedItems(
+      uploadSession,
       remotePath,
       plan.items.map((item) => ({
         localPath: item.localPath,
@@ -436,7 +441,11 @@
       })),
     );
     uploadStore.setActiveTab('active');
-    setTimeout(() => loadDirectory(currentPath), 2000);
+    for (const id of ids) {
+      subscribeToTransfer(id, 'upload', () => {
+        if ($activeSessionIdStore === uploadSession && currentPath === remotePath) loadDirectory(remotePath);
+      });
+    }
   }
 
   function askUploadConflict(spec) {
@@ -838,53 +847,35 @@
 
   let sessionProgressUnsub = null;
 
-  function applyUploadProgress(progress) {
-    const transferID = progress?.transfer_id || progress?.transferId;
-    if (!transferID) return;
-    const transfer = {
-      id: transferID,
-      filename: progress.filename || progress.fileName || '未命名文件',
-      bytesSent: progress.bytes_sent ?? progress.bytesSent ?? 0,
-      totalBytes: progress.total_bytes ?? progress.totalBytes ?? 0,
-      percentage: progress.percentage ?? 0,
-      speed: progress.speed ?? 0,
-      status: progress.status || 'running',
-      error: progress.error || '',
-    };
-
-    const existing = $uploadStore.transfers.find(t => t.id === transferID);
-    if (existing) {
-      uploadStore.updateTransfer(transferID, transfer);
-      return;
-    }
-    uploadStore.addTransfer(transfer);
-    if (transfer.status === 'running') {
-      uploadStore.setActiveTab('active');
-    }
-  }
-
   $: if ($activeSessionIdStore !== sessionProgressSession) {
     sessionProgressUnsub?.();
     sessionProgressUnsub = null;
     sessionProgressSession = $activeSessionIdStore;
     if (sessionProgressSession) {
-      sessionProgressUnsub = EventsOn(`sftp:session-progress:${sessionProgressSession}`, applyUploadProgress);
+      sessionProgressUnsub = EventsOn(`sftp:session-progress:${sessionProgressSession}`, (progress) => {
+        if (progress.status === 'completed' && progress.resumed_at && canUseFileManager) loadDirectory(currentPath);
+      });
     }
   }
 
   // Transfer progress subscription（上传/下载共用；kind 仅作方向标记）
-  function subscribeToTransfer(transferID, kind) {
+  function subscribeToTransfer(transferID, kind, onFinish) {
+    const existing = $uploadStore.transfers.find(t => t.id === transferID);
+    if (existing && existing.status !== 'running') {
+      onFinish?.();
+      return;
+    }
     const eventName = `sftp:progress:${transferID}`;
     const unsubscriber = EventsOn(eventName, (progress) => {
       if (!shouldApplyTransferProgress(kind)) return;
-      applyUploadProgress({
-        ...progress,
-        transfer_id: progress?.transfer_id || transferID,
-        direction: kind || 'upload',
-      });
+      if (['completed', 'failed', 'cancelled', 'paused'].includes(progress.status)) {
+        unsubscriber();
+        progressUnsubscribers.delete(unsubscriber);
+        onFinish?.();
+      }
     });
 
-    progressUnsubscribers.push(unsubscriber);
+    progressUnsubscribers.add(unsubscriber);
   }
 
   function navigateTo(path, isManual = false) {
@@ -1113,9 +1104,14 @@
     error = null;
     selectedFiles = new Set();
     expandedDirs = new Set();
-    currentPath = '/';
-    sessionPaths = new Map();
-    sessionDirectoryTracking = new Map();
+    directoryRequest++;
+    isLoading = false;
+    // 自动重连保留原会话目录，文件列表和选择仍需重新读取。
+    if (!currentSession?.retryStatus) {
+      currentPath = '/';
+      sessionPaths = new Map();
+      sessionDirectoryTracking = new Map();
+    }
     // Reset file manager config history but keep settings
     fileManagerConfig = {
       directoryTracking: false,

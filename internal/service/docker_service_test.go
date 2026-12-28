@@ -197,14 +197,14 @@ func TestDockerSSHDialFailFallsBackToCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(list) != 1 || list[0].ID != "abcdef123456" || list[0].Name != "web" {
+	if len(list) != 1 || list[0].ID != "abcdef123456" || list[0].FullID != "abcdef1234567890" || list[0].Name != "web" {
 		t.Fatalf("list: %+v", list)
 	}
 	if list[0].Via != "cli" {
 		t.Fatalf("CLI 模式应标记 via=cli: %+v", list[0])
 	}
 	last := sess.commands[len(sess.commands)-1]
-	if !strings.Contains(last, "docker ps -a") || !strings.Contains(last, "{{json .}}") {
+	if !strings.Contains(last, "docker ps -a --no-trunc") || !strings.Contains(last, "{{json .}}") {
 		t.Fatalf("cmd: %q", last)
 	}
 	if mode := svc.sessionMode("s1"); mode != dockerModeCLI {
@@ -215,8 +215,8 @@ func TestDockerSSHDialFailFallsBackToCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	last = sess.commands[len(sess.commands)-1]
-	if strings.Contains(last, " -a") {
-		t.Fatalf("running-only cmd should not use -a: %q", last)
+	if strings.Contains(last, " -a") || !strings.Contains(last, "--no-trunc") {
+		t.Fatalf("unexpected running-only cmd: %q", last)
 	}
 
 	if err := svc.CloseDocker("s1"); err != nil {
@@ -262,12 +262,15 @@ func TestDockerCLIFallbackCommandFailure(t *testing.T) {
 }
 
 func TestDockerSSHAPIPathViaTunnel(t *testing.T) {
+	const fullID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/_ping":
 			_, _ = w.Write([]byte("OK"))
 		case "/containers/json":
-			_, _ = w.Write([]byte(`[{"Id":"0123456789abcdef","Names":["/api"],"Image":"img","Status":"Up","Created":1}]`))
+			_, _ = w.Write([]byte(`[{"Id":"` + fullID + `","Names":["/api"],"Image":"img","Status":"Up","Created":1}]`))
+		case "/containers/" + fullID + "/json":
+			_, _ = w.Write([]byte(`{"Id":"` + fullID + `","Name":"/api","State":{"Status":"running"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -286,8 +289,12 @@ func TestDockerSSHAPIPathViaTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 1 || list[0].Name != "api" || list[0].ID != "0123456789ab" {
+	if len(list) != 1 || list[0].Name != "api" || list[0].ID != "0123456789ab" || list[0].FullID != fullID {
 		t.Fatalf("list: %+v", list)
+	}
+	detail, err := svc.InspectDockerContainer("s1", list[0].FullID)
+	if err != nil || detail.Name != "api" || detail.State != "running" {
+		t.Fatalf("inspect via SSH: %+v, err=%v", detail, err)
 	}
 	if len(sess.commands) != 0 {
 		t.Fatalf("CLI should not be used: %v", sess.commands)

@@ -1,5 +1,5 @@
 import { MSSQL, MySQL, PLSQL, PostgreSQL, SQLite, StandardSQL } from '@codemirror/lang-sql';
-import { syntaxTree } from '@codemirror/language';
+import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { databaseSidebarCategories } from './databaseObjectTree.js';
 import { sqlDialect } from './jdbcProducts.js';
 import { splitEditorSql } from './sqlBatch.js';
@@ -44,8 +44,8 @@ function unquote(name) {
 }
 
 // 只看光标所在语句的直接子节点，避免把字面量、注释或其他语句中的 FROM 当作表引用。
-function tableReferences(state, pos) {
-  const statement = syntaxTree(state).topNode.childBefore(pos);
+function tableReferences(state, pos, tree) {
+  const statement = tree.topNode.childBefore(pos);
   if (statement?.name !== 'Statement' || (statement.to <= pos && statement.lastChild?.name === ';')) return [];
   const tokens = [];
   for (let node = statement.firstChild; node; node = node.nextSibling) {
@@ -107,7 +107,18 @@ export function createQueryCompletions(api, {
 
   async function complete(context) {
     const { state, pos, explicit } = context;
-    const node = syntaxTree(state).resolveInner(pos, -1);
+    // 首屏外的别名可能依赖光标之后的 FROM。分段推进同一棵树，给按键与取消事件留出时间。
+    const upto = Math.min(state.doc.length, pos + 4096);
+    let tree;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 0));
+      if (context.aborted) return null;
+      tree = ensureSyntaxTree(state, upto, 8);
+      if (tree) break;
+    }
+    tree ??= syntaxTree(state);
+    if (tree.length < pos) return null;
+    const node = tree.resolveInner(pos, -1);
     if (['String', 'LineComment', 'BlockComment', 'Bytes'].includes(node.name)) return null;
     const quoted = node.name === 'QuotedIdentifier' ? state.sliceDoc(node.from, node.from + 1) : '';
     const from = quoted ? node.from : context.matchBefore(/[\p{L}\p{N}_$]+$/u)?.from ?? pos;
@@ -119,7 +130,7 @@ export function createQueryCompletions(api, {
     const tableNames = () => cached(null, async () => (await api.ListDatabaseObjects(...scope, types)) || []);
     const options = [];
     if (!tablePosition) {
-      let refs = tableReferences(state, pos);
+      let refs = tableReferences(state, pos, tree);
       if (qualifier) {
         const ref = refs.find(ref => same(ref.alias, qualifier) || same(ref.name, qualifier));
         refs = [ref || { name: qualifier }];

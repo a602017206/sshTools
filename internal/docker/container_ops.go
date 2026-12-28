@@ -72,8 +72,17 @@ type containerInspectJSON struct {
 		Source      string `json:"Source"`
 		Destination string `json:"Destination"`
 	} `json:"Mounts"`
-	State struct {
-		Status string `json:"Status"`
+	RestartCount int `json:"RestartCount"`
+	State        struct {
+		Status     string `json:"Status"`
+		ExitCode   int    `json:"ExitCode"`
+		OOMKilled  bool   `json:"OOMKilled"`
+		Error      string `json:"Error"`
+		StartedAt  string `json:"StartedAt"`
+		FinishedAt string `json:"FinishedAt"`
+		Health     struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
 	} `json:"State"`
 	Config struct {
 		Image      string   `json:"Image"`
@@ -82,6 +91,11 @@ type containerInspectJSON struct {
 		Entrypoint []string `json:"Entrypoint"`
 	} `json:"Config"`
 	HostConfig struct {
+		Memory        int64 `json:"Memory"`
+		NanoCPUs      int64 `json:"NanoCpus"`
+		RestartPolicy struct {
+			Name string `json:"Name"`
+		} `json:"RestartPolicy"`
 		NetworkMode string `json:"NetworkMode"`
 	} `json:"HostConfig"`
 	NetworkSettings struct {
@@ -138,18 +152,28 @@ func mapContainerDetail(raw containerInspectJSON) ContainerDetail {
 		entrypoint = []string{}
 	}
 	return ContainerDetail{
-		ID:          shortContainerID(raw.ID),
-		Name:        strings.TrimPrefix(raw.Name, "/"),
-		Image:       image,
-		State:       status,
-		Status:      status,
-		Ports:       formatInspectPorts(raw.NetworkSettings.Ports),
-		NetworkMode: raw.HostConfig.NetworkMode,
-		Created:     created,
-		Mounts:      mounts,
-		Env:         env,
-		Cmd:         cmd,
-		Entrypoint:  entrypoint,
+		ID:            shortContainerID(raw.ID),
+		Name:          strings.TrimPrefix(raw.Name, "/"),
+		Image:         image,
+		State:         status,
+		Status:        status,
+		Ports:         formatInspectPorts(raw.NetworkSettings.Ports),
+		RestartCount:  raw.RestartCount,
+		Health:        raw.State.Health.Status,
+		ExitCode:      raw.State.ExitCode,
+		OOMKilled:     raw.State.OOMKilled,
+		StateError:    raw.State.Error,
+		StartedAt:     raw.State.StartedAt,
+		FinishedAt:    raw.State.FinishedAt,
+		RestartPolicy: raw.HostConfig.RestartPolicy.Name,
+		MemoryLimit:   raw.HostConfig.Memory,
+		NanoCPUs:      raw.HostConfig.NanoCPUs,
+		NetworkMode:   raw.HostConfig.NetworkMode,
+		Created:       created,
+		Mounts:        mounts,
+		Env:           env,
+		Cmd:           cmd,
+		Entrypoint:    entrypoint,
 	}
 }
 

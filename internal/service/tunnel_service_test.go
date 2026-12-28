@@ -84,3 +84,57 @@ func TestTunnelServiceStatusWithoutRunning(t *testing.T) {
 		t.Fatalf("未启动状态不符: %+v", state)
 	}
 }
+
+func TestTunnelStatusKeepsRulesForBrokenServerReference(t *testing.T) {
+	ts := newTunnelTestService(t)
+	for _, ref := range []string{"self", "missing", ""} {
+		id := "t-" + ref
+		if ref == "self" {
+			ref = id
+		}
+		item := tunnelConfig(id, ref, []config.TunnelRule{{
+			ID: "r1", Kind: config.TunnelKindLocal, Name: "本地", ListenHost: "127.0.0.1", ListenPort: 15432, TargetHost: "localhost", TargetPort: 5432,
+		}})
+		if err := ts.connections.AddConnection(item); err != nil {
+			t.Fatal(err)
+		}
+		if ts.ValidateConfig(item) == nil {
+			t.Fatal("不能保存失效的关联")
+		}
+		state, err := ts.Status(id)
+		if err != nil || state.Running || state.Error == "" || len(state.Rules) != 1 || state.Rules[0].Rule.ID != "r1" {
+			t.Fatalf("失效关联仍应显示规则与原因: %+v %v", state, err)
+		}
+		if ts.Start(id) == nil {
+			t.Fatal("关联失效时不能启动隧道")
+		}
+		item.Metadata = map[string]string{"server_connection_id": "ssh1"}
+		if err := ts.ValidateConfig(item); err != nil {
+			t.Fatal(err)
+		}
+		if err := ts.connections.UpdateConnection(item); err != nil {
+			t.Fatal(err)
+		}
+		if state, err = ts.Status(id); err != nil || state.Error != "" || state.Running {
+			t.Fatal("重新关联后应恢复待启动状态")
+		}
+	}
+}
+
+func TestTunnelStatusDoesNotRequireSavedPassword(t *testing.T) {
+	ts := newTunnelTestService(t)
+	if err := ts.connections.AddConnection(config.ConnectionConfig{ID: "server", Type: "ssh", AuthType: "password"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.connections.AddConnection(tunnelConfig("t", "server", []config.TunnelRule{{
+		ID: "r", Kind: config.TunnelKindSOCKS5, Name: "代理", ListenHost: "127.0.0.1", ListenPort: 1080,
+	}})); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := ts.Status("t"); err != nil || state.Error != "" || len(state.Rules) != 1 {
+		t.Fatalf("查看规则不应读取密码: %+v %v", state, err)
+	}
+	if ts.Start("t") == nil {
+		t.Fatal("缺少凭据时仍应拒绝启动")
+	}
+}

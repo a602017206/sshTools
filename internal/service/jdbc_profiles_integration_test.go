@@ -218,3 +218,96 @@ func TestJDBCFileProfiles(t *testing.T) {
 		}
 	})
 }
+
+func TestH2BuiltinProfile(t *testing.T) {
+	jars := os.Getenv("H2_JARS")
+	if jars == "" {
+		t.Skip("set H2_JARS to the folder with the built-in H2 jar")
+	}
+	java, err := exec.LookPath("java")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	manager := NewAgentProcessManager(nil, AgentProcessConfig{JavaPath: java, AgentJar: os.Getenv("JDBC_AGENT_JAR")})
+	handle, err := manager.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Stop()
+	client, closeClient, err := NewGRPCJdbcAgentClient(ctx, "127.0.0.1", handle.Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClient()
+	gateway := NewManagedJDBCGateway(&managedGatewaySupervisor{current: &JDBCAgentConnection{Client: client, Token: handle.Token}})
+	root := t.TempDir()
+	catalog := NewDriverCatalogService(filepath.Join(root, "manifest.json"), root)
+	_, profile, err := catalog.GetRecommendedProfile("h2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.InstallPath = root
+	if err := os.Symlink(jars, filepath.Join(root, "jars")); err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetProfileResolver(func(context.Context, config.DatabaseConfig) (config.JDBCDriverProfile, error) { return *profile, nil })
+	ds := NewDatabaseServiceWithGateway(nil, gateway)
+	targets := []string{"mem:test", "file:" + filepath.Join(root, "订单 test")}
+	if os.Getenv("H2_TEST_TCP") == "1" {
+		targets = append(targets, "testdb")
+	}
+	for _, target := range targets {
+		connect := func() {
+			if err := ds.ConnectDatabase("h2", "127.0.0.1", 19092, "sa", "", "h2", target); err != nil {
+				t.Fatal(err)
+			}
+		}
+		connect()
+		dbs, err := ds.ListDatabases("h2")
+		if err != nil || len(dbs) != 1 {
+			t.Fatalf("catalog %v %v", dbs, err)
+		}
+		names, err := ds.ListSchemas("h2", dbs[0])
+		if err != nil || !slices.Contains(names, "PUBLIC") {
+			t.Fatalf("schemas %v %v", names, err)
+		}
+		if _, err := ds.ExecuteQuery("h2", "CREATE SCHEMA AUDIT"); err != nil {
+			t.Fatal(err)
+		}
+		id, err := ds.OpenQuerySession("h2", dbs[0], "AUDIT")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{"CREATE TABLE TEST (ID INT PRIMARY KEY, TITLE VARCHAR(50))", "INSERT INTO TEST VALUES (1,'ok')", "UPDATE TEST SET TITLE='done' WHERE ID=1"} {
+			if _, err := ds.ExecuteQuery(id, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ds.CloseDatabase(id); err != nil {
+			t.Fatal(err)
+		}
+		tables, err := ds.ListTablesInSchema("h2", dbs[0], "AUDIT")
+		if err != nil || !slices.Contains(tables, "TEST") {
+			t.Fatalf("tables %v %v", tables, err)
+		}
+		schema, err := ds.GetTableSchemaInSchema("h2", dbs[0], "AUDIT", "TEST")
+		if err != nil || len(schema.Columns) != 2 || !schema.Columns[0].IsPrimaryKey {
+			t.Fatalf("columns %v %v", schema, err)
+		}
+		if strings.HasPrefix(target, "file:") {
+			if err := ds.CloseDatabase("h2"); err != nil {
+				t.Fatal(err)
+			}
+			connect()
+		}
+		result, err := ds.ExecuteQuery("h2", "SELECT TITLE FROM AUDIT.TEST")
+		if err != nil || len(result.Rows) != 1 || result.Rows[0][0] != "done" {
+			t.Fatalf("read %v %v", result, err)
+		}
+		if err := ds.CloseDatabase("h2"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

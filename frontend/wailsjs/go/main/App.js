@@ -94,6 +94,14 @@ export function ConnectSSH(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
   return window['go']['main']['App']['ConnectSSH'](arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9);
 }
 
+export function ConnectSSHRoute(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12) {
+  return window['go']['main']['App']['ConnectSSHRoute'](arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12);
+}
+
+export function ConnectSSHViaJump(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11) {
+  return window['go']['main']['App']['ConnectSSHViaJump'](arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11);
+}
+
 export function CopilotCancel(arg1) {
   return window['go']['main']['App']['CopilotCancel'](arg1);
 }
@@ -458,6 +466,10 @@ export function MutateNativeDatabaseResource(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['MutateNativeDatabaseResource'](arg1, arg2, arg3, arg4, arg5);
 }
 
+export function OpenDatabaseQuerySession(arg1, arg2, arg3) {
+  return window['go']['main']['App']['OpenDatabaseQuerySession'](arg1, arg2, arg3);
+}
+
 export function ParseURL(arg1) {
   return window['go']['main']['App']['ParseURL'](arg1);
 }
@@ -524,6 +536,26 @@ export function RestartDockerContainer(arg1, arg2) {
 
 export function RestartJDBCAgent() {
   return window['go']['main']['App']['RestartJDBCAgent']();
+}
+
+export function ResolveSSHHostKey(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ResolveSSHHostKey'](arg1, arg2, arg3);
+}
+
+export function DiscardPausedTransfer(arg1, arg2) {
+  return window['go']['main']['App']['DiscardPausedTransfer'](arg1, arg2);
+}
+
+export function PauseTransfer(arg1) {
+  return window['go']['main']['App']['PauseTransfer'](arg1);
+}
+
+export function ResumeTransfer(arg1, arg2) {
+  return window['go']['main']['App']['ResumeTransfer'](arg1, arg2);
+}
+
+export function RetrySSH(arg1, arg2, arg3) {
+  return window['go']['main']['App']['RetrySSH'](arg1, arg2, arg3);
 }
 
 export function SaveBinaryFile(arg1, arg2) {
@@ -704,6 +736,14 @@ export function SuggestCommands(arg1, arg2, arg3) {
 
 export function TestConnection(arg1, arg2, arg3, arg4, arg5, arg6) {
   return window['go']['main']['App']['TestConnection'](arg1, arg2, arg3, arg4, arg5, arg6);
+}
+
+export function TestSSHRoute(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) {
+  return window['go']['main']['App']['TestSSHRoute'](arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+}
+
+export function TestConnectionViaJump(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) {
+  return window['go']['main']['App']['TestConnectionViaJump'](arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8);
 }
 
 export function TestDatabaseConnection(arg1, arg2, arg3, arg4, arg5, arg6) {

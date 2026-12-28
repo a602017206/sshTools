@@ -1,4 +1,5 @@
 import { writable, derived } from 'svelte/store';
+import { ASSET_DOMAINS } from './lib/assetDomain.js';
 
 export const assetsStore = writable([]);
 
@@ -78,6 +79,10 @@ export function toggleTheme() {
 // ==================== UI Store ====================
 // UI 状态
 
+function validSize(value, min, max) {
+  return Number.isFinite(value) && value >= min && value <= max;
+}
+
 // 从 localStorage 加载配置
 function loadUIConfig() {
   if (typeof window === 'undefined') return null;
@@ -87,9 +92,14 @@ function loadUIConfig() {
 
     const config = JSON.parse(saved);
 
-    // 确保数字类型正确（JSON.parse 会将数字转换为字符串）
-    if (config.sidebarWidth) config.sidebarWidth = Number(config.sidebarWidth);
-    if (config.rightPanelWidth) config.rightPanelWidth = Number(config.rightPanelWidth);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
+    // 兼容旧配置中的数字字符串，丢弃超出拖动范围的宽度。
+    for (const [key, min, max] of [['sidebarWidth', 200, 420], ['rightPanelWidth', 300, 600]]) {
+      const width = Number(config[key]);
+      if (validSize(width, min, max)) config[key] = width;
+      else delete config[key];
+    }
+    if (typeof config.paneSizes !== 'object' || Array.isArray(config.paneSizes)) delete config.paneSizes;
     if (config.fileManagerHeight) config.fileManagerHeight = Number(config.fileManagerHeight);
 
     return config;
@@ -98,7 +108,7 @@ function loadUIConfig() {
   }
 }
 
-const DOMAIN_IDS = new Set(['all', 'ssh', 'database', 'cache', 'search', 'mq', 'docker']);
+const DOMAIN_IDS = new Set(ASSET_DOMAINS.map(({ id }) => id));
 
 const defaultUIConfig = {
   isDevToolsOpen: false,
@@ -111,6 +121,7 @@ const defaultUIConfig = {
 };
 
 const savedConfig = loadUIConfig();
+let hasSidebarWidth = savedConfig?.sidebarWidth != null;
 const resolvedActiveDomain = DOMAIN_IDS.has(savedConfig?.activeDomain)
   ? savedConfig.activeDomain
   : defaultUIConfig.activeDomain;
@@ -139,6 +150,24 @@ export const sidebarWidthStore = derived(uiStore, ($ui) => $ui.sidebarWidth);
 export const rightPanelWidthStore = derived(uiStore, ($ui) => $ui.rightPanelWidth);
 export const fileManagerHeightStore = derived(uiStore, ($ui) => $ui.fileManagerHeight);
 
+// 同一用途的分栏共用本机尺寸。默认值为 null 时由页面的 CSS 决定高度。
+export function paneSize(name, reset, min, max) {
+  const { subscribe } = derived(uiStore, ui => {
+    const size = ui.paneSizes?.[name];
+    return validSize(size, min, max) ? size : reset;
+  });
+  function set(value) {
+    if (value !== reset && !validSize(value, min, max)) return;
+    uiStore.update(ui => {
+      const paneSizes = { ...ui.paneSizes };
+      if (value === reset) delete paneSizes[name];
+      else paneSizes[name] = value;
+      return { ...ui, paneSizes };
+    });
+  }
+  return { subscribe, set };
+}
+
 // UI 动作
 export function toggleDevTools() {
   uiStore.update($ui => ({ ...$ui, isDevToolsOpen: !$ui.isDevToolsOpen }));
@@ -152,7 +181,12 @@ export function toggleMonitor() {
   uiStore.update($ui => ({ ...$ui, isMonitorOpen: !$ui.isMonitorOpen }));
 }
 
+export function restoreSidebarWidth(width) {
+  if (!hasSidebarWidth && validSize(width, 200, 420)) setSidebarWidth(width);
+}
+
 export function setSidebarWidth(width) {
+  hasSidebarWidth = true;
   uiStore.update($ui => ({ ...$ui, sidebarWidth: width }));
 }
 

@@ -27,7 +27,7 @@ func (c *Client) GetContainerLogs(ctx context.Context, id string, tail int) (str
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return "", fmt.Errorf("docker: get container logs failed: %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
-	decoded, err := readDockerMultiplexed(resp.Body)
+	decoded, err := io.ReadAll(containerLogReader(resp))
 	if err != nil {
 		return "", err
 	}
@@ -50,9 +50,8 @@ func (c *Client) FollowContainerLogs(ctx context.Context, id string, tail int) (
 		return nil, fmt.Errorf("docker: follow container logs failed: %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	rc := &demuxLogReadCloser{
-		ctx:  ctx,
-		body: resp.Body,
-		mr:   newMultiplexReader(resp.Body),
+		body:   resp.Body,
+		reader: containerLogReader(resp),
 	}
 	go func() {
 		<-ctx.Done()
@@ -75,9 +74,13 @@ func containerLogsURL(baseURL, id string, tail int, follow bool) string {
 	return fmt.Sprintf("%s/containers/%s/logs?%s", baseURL, id, v.Encode())
 }
 
-func readDockerMultiplexed(r io.Reader) ([]byte, error) {
-	mr := newMultiplexReader(r)
-	return io.ReadAll(mr)
+// TTY 日志没有 stdout/stderr 复用帧头，短日志也应立即交给调用方。
+func containerLogReader(resp *http.Response) io.Reader {
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), "application/vnd.docker.raw-stream") {
+		return resp.Body
+	}
+	return newMultiplexReader(resp.Body)
 }
 
 type multiplexReader struct {
@@ -132,15 +135,14 @@ func (m *multiplexReader) readFrameHeader() error {
 }
 
 type demuxLogReadCloser struct {
-	ctx       context.Context
 	body      io.ReadCloser
-	mr        *multiplexReader
+	reader    io.Reader
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (d *demuxLogReadCloser) Read(p []byte) (int, error) {
-	return d.mr.Read(p)
+	return d.reader.Read(p)
 }
 
 func (d *demuxLogReadCloser) Close() error {

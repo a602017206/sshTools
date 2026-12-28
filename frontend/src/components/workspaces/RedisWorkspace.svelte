@@ -1,12 +1,19 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { redisEditorContext } from '../../lib/redisConsole.js';
+  import RedisConsole from './RedisConsole.svelte';
+  import RedisStream from './RedisStream.svelte';
+  import RedisCollection from './RedisCollection.svelte';
+  import RedisKeyBrowser from './RedisKeyBrowser.svelte';
+  import RedisOverview from './RedisOverview.svelte';
+  import CopyValue from '../ui/CopyValue.svelte';
+  import { redisDirectory } from '../../lib/redisBrowser.js';
   import DatabaseTypeIcon from '../icons/DatabaseTypeIcon.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import RedisKeyEditor from '../RedisKeyEditor.svelte';
   import { nativeDatabaseWorkspace } from '../../lib/nativeDatabaseWorkspace.js';
   import {
     NATIVE_DB_OPERATIONS,
-    buildRedisCLIQuery,
     buildRedisDeleteKeysPayload,
     buildRedisSavePayload,
     canSaveRedisEditor,
@@ -19,13 +26,17 @@
   } from '../../lib/nativeDatabaseOperations.js';
   import { copilotStore } from '../../stores/copilot.js';
   import { COPILOT_APPLY_NATIVE, COPILOT_EXECUTE_NATIVE } from '../../lib/copilotApply.js';
-  import { applyNativeArtifactToRedis, normalizeRedisCLICommand } from '../../lib/nativeCopilotApply.js';
+  import { applyNativeArtifactToRedis } from '../../lib/nativeCopilotApply.js';
 
   export let sessionId = null;
   export let dbConfig = null;
 
   let redisDatabases = [];
   let redisKeys = [];
+  let keyBrowser;
+  $: topGroups = !selectedResource && activeTab === 'key'
+    ? redisDirectory(redisKeys, '', '', true).groups.sort((a,b) => b[1] - a[1]).slice(0,8)
+    : [];
   let selectedRedisDb = '';
   let keyPattern = '*';
   let scanCursor = '0';
@@ -44,18 +55,67 @@
   let details = null;
   let redisEditor = null;
   let redisEditTTL = '';
+  let pendingNavigation = null;
+  $: original = details ? createRedisEditorState(details.content) : null;
+  $: dirty = !!(original && redisEditor && ['string', 'json'].includes(redisEditor.type) &&
+    (redisEditor.value !== original.value || redisEditTTL !== initialTTL(original)));
+
+  function initialTTL(editor) {
+    return editor.ttlSeconds > 0 || (editor.type === 'string' && editor.ttlSeconds === 0)
+      ? String(editor.ttlSeconds) : '';
+  }
+
+  function resetEditor() {
+    redisEditor = createRedisEditorState(details.content);
+    redisEditTTL = initialTTL(redisEditor);
+  }
+
+  function navigate(next) {
+    if (dirty) pendingNavigation = next;
+    else return next();
+  }
+
+  function chooseKey(key) {
+    if (dirty && key.name === selectedResource) activeTab = 'key';
+    else navigate(() => selectResource(key));
+  }
+
+  function chooseDatabase(event) {
+    const next = event.currentTarget.value;
+    event.currentTarget.value = selectedRedisDb;
+    navigate(() => changeDatabase(next));
+  }
+
   let showDeleteConfirm = false;
   let showBatchDeleteConfirm = false;
   let activeTab = 'key';
+  let overviewMounted = false;
+  $: monitoring = activeTab === 'overview';
+  $: if (monitoring) overviewMounted = true;
+
+  function browseDatabase(db) {
+    if (saving) return;
+    if (db === selectedRedisDb) {
+      activeTab = 'key';
+      return;
+    }
+    navigate(() => {
+      activeTab = 'key';
+      if (!redisDatabases.some(item => item.name === db)) redisDatabases = [...redisDatabases, { name:db }];
+      return changeDatabase(db);
+    });
+  }
   let cliCommand = 'PING';
-  let cliResult = '';
+  let cli, cliResults = [], cliHistory = [];
   let selectedKeySet = new Set();
   let showCreateDialog = false;
   let createKeyName = '';
   let createKeyType = 'string';
   let createKeyValue = '';
   let createKeyTTL = '';
+  let createStreamField = 'data';
 
+  $: if (dirty) actionMessage = '';
   $: databaseType = dbConfig?.metadata?.db_type || 'redis';
   $: workspace = nativeDatabaseWorkspace(databaseType || 'redis');
   $: redisDbOptions = redisDatabaseOptions(redisDatabases);
@@ -66,7 +126,7 @@
       objectKind: selectedResource ? 'key' : (selectedRedisDb ? 'database' : ''),
       objectName: selectedResource || selectedRedisDb || '',
       objectParent: selectedRedisDb || '',
-      editorContent: activeTab === 'cli' ? cliCommand : (redisEditor ? JSON.stringify(redisEditor) : ''),
+      editorContent: activeTab === 'cli' ? redisEditorContext(cliCommand) : (redisEditor ? JSON.stringify(redisEditor) : ''),
       pattern: keyPattern
     });
   }
@@ -75,6 +135,11 @@
     loadResources();
     const handleApplyNative = (event) => {
       if (!event?.detail || event.detail.sessionId !== sessionId) return;
+      if (saving) return;
+      if (dirty) {
+        errorMessage = '当前键有未保存的修改，请先保存或撤销。';
+        return;
+      }
       const next = applyNativeArtifactToRedis(event.detail.artifact, {
         selectedRedisDb,
         selectedResource,
@@ -106,6 +171,7 @@
     const handleExecuteNative = async (event) => {
       if (!event?.detail || event.detail.sessionId !== sessionId) return;
       const next = handleApplyNative(event);
+      if (!next) return;
       const artifact = event.detail.artifact;
       if (!artifact) return;
       if (String(artifact.type || '').toLowerCase() === 'native_mutation') {
@@ -123,7 +189,8 @@
         return;
       }
       activeTab = 'cli';
-      await runCLI({ readOnly: true });
+      await tick();
+      await cli?.runReadOnly();
     };
 
     window.addEventListener(COPILOT_APPLY_NATIVE, handleApplyNative);
@@ -142,7 +209,7 @@
       redisDatabases = await window.wailsBindings.ListNativeDatabaseResources(sessionId) || [];
       const configuredDb = selectedRedisDb || String(dbConfig?.metadata?.database ?? '').trim();
       const next = redisDatabases.some(item => item.name === configuredDb) ? configuredDb : (redisDatabases[0]?.name || '0');
-      if (next !== selectedRedisDb) await changeDatabase(next);
+      if (next !== selectedRedisDb) await navigate(() => changeDatabase(next));
       else await reloadRedisKeys();
     } catch (error) {
       errorMessage = `加载失败: ${error?.message || error || '未知错误'}`;
@@ -198,6 +265,8 @@
     detailVersion++;
     loadingDetails = false;
     selectedRedisDb = db;
+    cliResults = [];
+    cliCommand = 'PING';
     selectedResource = null;
     selectedParent = '';
     details = null;
@@ -219,8 +288,7 @@
       const data = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, selectedParent, resource.name);
       if (request !== detailVersion) return;
       details = data;
-      redisEditor = createRedisEditorState(details.content);
-      redisEditTTL = redisEditor.ttlSeconds > 0 ? String(redisEditor.ttlSeconds) : '';
+      resetEditor();
     } catch (error) {
       if (request !== detailVersion) return;
       details = null;
@@ -229,13 +297,6 @@
     } finally {
       if (request === detailVersion) loadingDetails = false;
     }
-  }
-
-  function toggleKeySelection(name, checked) {
-    const next = new Set(selectedKeySet);
-    if (checked) next.add(name);
-    else next.delete(name);
-    selectedKeySet = next;
   }
 
   async function mutateResource(operation, name, payload, parent = selectedRedisDb) {
@@ -252,14 +313,16 @@
         payload
       );
       actionMessage = formatMutationMessage(result);
-      await reloadRedisKeys();
+      if (operation !== NATIVE_DB_OPERATIONS.REDIS_SAVE) await reloadRedisKeys();
       if (selectedResource && parent === selectedRedisDb) {
         if ((operation === NATIVE_DB_OPERATIONS.REDIS_DELETE && name === selectedResource) ||
           (operation === NATIVE_DB_OPERATIONS.REDIS_DELETE_KEYS && JSON.parse(payload).keys.includes(selectedResource))) {
           detailVersion++;
           selectedResource = details = redisEditor = null;
           loadingDetails = false;
-        } else await refreshSelectedResource();
+        } else if (!dirty || (operation === NATIVE_DB_OPERATIONS.REDIS_SAVE && selectedResource === name)) {
+          await refreshSelectedResource();
+        }
       }
       return true;
     } catch (error) {
@@ -271,9 +334,43 @@
 
   async function refreshSelectedResource() {
     if (!selectedResource) return;
-    details = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, selectedParent, selectedResource);
-    redisEditor = createRedisEditorState(details.content);
-    redisEditTTL = redisEditor.ttlSeconds > 0 ? String(redisEditor.ttlSeconds) : '';
+    const request = ++detailVersion;
+    try {
+      const data = await window.wailsBindings.DescribeNativeDatabaseResource(sessionId, selectedParent, selectedResource);
+      if (request !== detailVersion) return;
+      details = data;
+      resetEditor();
+    } catch (error) {
+      if (request === detailVersion) errorMessage = `写入成功，刷新详情失败：${error?.message || error}`;
+    }
+  }
+
+  async function commitItem(change, operation = 'collection_item') {
+    if (saving) throw new Error('上一次操作尚未完成');
+    const key = selectedResource;
+    const version = detailVersion;
+    saving = true;
+    actionMessage = errorMessage = '';
+    try {
+      const result = await window.wailsBindings.MutateNativeDatabaseResource(
+        sessionId, selectedParent, key, operation, JSON.stringify(change)
+      );
+      const { removed } = parseNativeResourceContent(result.content);
+      if (version !== detailVersion) return true;
+      actionMessage = formatMutationMessage(result);
+      if (removed) {
+        detailVersion++;
+        selectedResource = details = redisEditor = null;
+        redisKeys = redisKeys.filter(item => item.name !== key);
+        selectedKeySet.delete(key);
+        selectedKeySet = selectedKeySet;
+      } else if (change.action === 'ttl') {
+        await refreshSelectedResource();
+      }
+      return removed;
+    } finally {
+      saving = false;
+    }
   }
 
   function saveRedisKey() {
@@ -313,6 +410,23 @@
       errorMessage = '请输入键名';
       return;
     }
+    if (createKeyType === 'stream') {
+      const ttl = Number(createKeyTTL);
+      if (!createStreamField || !Number.isSafeInteger(ttl) || ttl < 0) {
+        errorMessage = '请填写首条消息的字段名和有效的过期秒数';
+        return;
+      }
+      showCreateDialog = false;
+      const created = await mutateResource('stream', name, JSON.stringify({
+        action:'create', id:'*', fields:[{ name:createStreamField, value:createKeyValue }], ttlSeconds:ttl
+      }));
+      if (created) {
+        createKeyName = createKeyValue = createKeyTTL = '';
+        createStreamField = 'data';
+        navigate(() => selectResource({name}));
+      }
+      return;
+    }
     const state = {
       type: createKeyType,
       value: createKeyValue,
@@ -334,27 +448,6 @@
     createKeyTTL = '';
   }
 
-  async function runCLI({ readOnly = false } = {}) {
-    if (!window.wailsBindings?.ExecuteNativeDatabaseQuery) return;
-    saving = true;
-    errorMessage = '';
-    try {
-      cliCommand = normalizeRedisCLICommand(cliCommand);
-      const result = await window.wailsBindings.ExecuteNativeDatabaseQuery(
-        sessionId,
-        selectedRedisDb,
-        '',
-        buildRedisCLIQuery(cliCommand, { readOnly })
-      );
-      actionMessage = formatMutationMessage(result);
-      const parsed = parseNativeResourceContent(result.content);
-      cliResult = JSON.stringify(parsed, null, 2);
-    } catch (error) {
-      errorMessage = `CLI 失败: ${error?.message || error || '未知错误'}`;
-    } finally {
-      saving = false;
-    }
-  }
 </script>
 
 <section class="native-database-panel" aria-label={workspace.title}>
@@ -364,18 +457,21 @@
       <strong>{dbConfig?.name || workspace.title}</strong>
       <span>{workspace.title}</span>
     </div>
+    {#if !monitoring}
     <div class="native-database-panel__header-actions">
-      <button class="native-database-panel__refresh" type="button" on:click={() => { showCreateDialog = true; }}>新建键</button>
+      <button class="native-database-panel__refresh" type="button" disabled={saving} on:click={() => { showCreateDialog = true; }}>新建键</button>
       <button class="native-database-panel__refresh" type="button" on:click={loadResources} disabled={loading || saving}>
         {loading ? '加载中…' : '刷新'}
       </button>
     </div>
+    {/if}
   </header>
 
+  {#if !monitoring}
   <div class="native-database-panel__toolbar native-database-panel__toolbar--top">
     <label>
       <span>逻辑库</span>
-      <select class="native-database-panel__db-select" aria-label="逻辑库" value={selectedRedisDb} disabled={saving} on:change={e => changeDatabase(e.currentTarget.value)}>
+      <select class="native-database-panel__db-select" aria-label="逻辑库" value={selectedRedisDb} disabled={saving} on:change={chooseDatabase}>
         {#each redisDbOptions as option}
           <option value={option.value}>{option.label}</option>
         {/each}
@@ -395,109 +491,97 @@
     </label>
     <button type="button" on:click={reloadRedisKeys} disabled={loadingRedisKeys}>扫描</button>
     {#if selectedCount}
-      <button type="button" class="danger" on:click={() => { showBatchDeleteConfirm = true; }}>删除选中 ({selectedCount})</button>
+      <button type="button" disabled={saving} class="danger" on:click={() => { showBatchDeleteConfirm = true; }}>删除选中 ({selectedCount})</button>
     {/if}
   </div>
 
+  {/if}
   <div class="native-database-panel__tabs">
-    <button type="button" class:active={activeTab === 'key'} on:click={() => activeTab = 'key'}>键详情</button>
-    <button type="button" class:active={activeTab === 'cli'} on:click={() => activeTab = 'cli'}>CLI</button>
+    <button type="button" disabled={saving} class:active={activeTab === 'key'} on:click={() => activeTab = 'key'}>键详情</button>
+    <button type="button" disabled={saving} aria-pressed={monitoring} class:active={monitoring} on:click={() => activeTab = 'overview'}>实例概览</button>
+    <button type="button" disabled={saving} class:active={activeTab === 'cli'} on:click={() => activeTab = 'cli'}>CLI</button>
   </div>
 
-  <div class="native-database-panel__body">
+  {#if overviewMounted}
+    <RedisOverview {sessionId} active={monitoring} database={selectedRedisDb} product={workspace.title} onBrowse={browseDatabase}/>
+  {/if}
+  {#if !monitoring && errorMessage}
+    <div class="native-database-panel__state native-database-panel__error" role="alert">{errorMessage}</div>
+  {:else if !monitoring && actionMessage}
+    <div class="native-database-panel__state native-database-panel__success" role="status">{actionMessage}</div>
+  {/if}
+  <div class="native-database-panel__body" hidden={monitoring}>
     <aside class="native-database-panel__list">
-      {#if errorMessage}
-        <div class="native-database-panel__state native-database-panel__error" role="alert">{errorMessage}</div>
-      {/if}
-      {#if actionMessage}
-        <div class="native-database-panel__state native-database-panel__success" role="status">{actionMessage}</div>
-      {/if}
-      {#if loadingRedisKeys && redisKeys.length === 0}
-        <div class="native-database-panel__state">正在扫描键…</div>
-      {:else if redisKeys.length === 0 && !hasMoreKeys}
-        <div class="native-database-panel__state">没有匹配的键。</div>
-      {:else}
-        <ul class="native-database-panel__tree native-database-panel__tree--flat">
-          {#each redisKeys as key}
-            <li>
-              <label class="native-database-panel__key-row">
-                <input
-                  type="checkbox"
-                  checked={selectedKeySet.has(key.name)}
-                  on:change={(e) => toggleKeySelection(key.name, e.currentTarget.checked)}
-                />
-                <button
-                  class="native-database-panel__resource native-database-panel__resource--leaf"
-                  type="button"
-                  class:selected={selectedResource === key.name}
-                  disabled={saving} on:click={() => selectResource(key)}
-                >
-                  <span>{key.name}</span>
-                </button>
-              </label>
-            </li>
-          {/each}
-        </ul>
-        {#if hasMoreKeys}
-          <button type="button" class="native-database-panel__more" on:click={() => loadRedisKeysPage(true)} disabled={loadingRedisKeys}>
-            {loadingRedisKeys ? '加载中…' : '加载更多'}
-          </button>
-        {/if}
-      {/if}
+      {#key selectedRedisDb}
+        <RedisKeyBrowser bind:this={keyBrowser} keys={redisKeys} selected={selectedResource}
+          bind:checked={selectedKeySet} loading={loadingRedisKeys} {saving} hasMore={hasMoreKeys}
+          loadMore={() => loadRedisKeysPage(true)} onSelect={chooseKey} />
+      {/key}
     </aside>
 
     <main class="native-database-panel__content native-database-panel__inspector">
       {#if activeTab === 'cli'}
-        <div class="redis-cli">
-          <p class="redis-cli__hint">命令（危险命令会被拒绝；写命令请确认后执行）。示例：<code>GET key</code>、<code>SCAN 0 MATCH mini* COUNT 100</code></p>
-          <div class="redis-cli__composer">
-            <textarea
-              class="redis-cli__input"
-              bind:value={cliCommand}
-              rows="2"
-              autocomplete="off"
-              autocapitalize="off"
-              autocorrect="off"
-              spellcheck="false"
-              placeholder="在此输入 Redis 命令…"
-              on:keydown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                  e.preventDefault();
-                  runCLI({ readOnly: false });
-                }
-              }}
-            ></textarea>
-            <div class="native-database-panel__editor-actions">
-              <button type="button" on:click={() => runCLI({ readOnly: true })} disabled={saving}>只读执行</button>
-              <button type="button" on:click={() => runCLI({ readOnly: false })} disabled={saving}>执行</button>
-            </div>
-          </div>
-          {#if cliResult}
-            <pre class="redis-cli__result">{cliResult}</pre>
-          {:else}
-            <div class="redis-cli__result redis-cli__result--empty">执行结果会显示在这里</div>
-          {/if}
-        </div>
+        {#key selectedRedisDb}
+          <RedisConsole bind:this={cli} bind:value={cliCommand} bind:results={cliResults} bind:history={cliHistory}
+            bind:saving {sessionId} database={selectedRedisDb} keys={redisKeys}
+            onStart={() => { actionMessage = errorMessage = ''; }} />
+        {/key}
       {:else if loadingDetails}
         <div class="native-database-panel__state">正在读取键…</div>
       {:else if details && redisEditor}
         <div class="native-database-panel__details">
-          <strong>{details.name || selectedResource}</strong>
-          <span>{details.summary}</span>
-          {#if redisEditor.truncated}
-            <p class="native-database-panel__warn">预览已截断，已禁用保存，避免用预览覆盖完整值。</p>
+          <div class="key-bar">
+            <strong>{details.name || selectedResource}</strong>
+            {#if dirty}
+              <span class="draft">未保存</span>
+              <button class="undo" disabled={saving} on:click={resetEditor}>撤销修改</button>
+            {/if}
+            <CopyValue label="复制键名" text={selectedResource} />
+            {#if ['string','json'].includes(redisEditor.type)}<CopyValue label={redisEditor.truncated ? '复制预览' : '复制值'} text={redisEditor.value} />{/if}
+          </div>
+          <span class="summary">{details.summary || redisEditor.type}</span>
+          {#if redisEditor.type === 'stream'}
+            {#key details}
+              <RedisStream {sessionId} database={selectedParent} keyName={selectedResource}
+                {saving} commit={change => commitItem(change, 'stream')} onDeleteKey={requestDeleteCurrentResource}
+                onBrowse={() => actionMessage = ''} />
+            {/key}
+          {:else if ['hash','list','set','zset'].includes(redisEditor.type)}
+            {#key details}
+              <RedisCollection {sessionId} database={selectedParent} keyName={selectedResource}
+                kind={redisEditor.type} ttlSeconds={redisEditor.ttlSeconds} {saving}
+                commit={commitItem} onDeleteKey={requestDeleteCurrentResource} />
+            {/key}
+          {:else}
+            <RedisKeyEditor
+              bind:state={redisEditor}
+              bind:ttlInput={redisEditTTL}
+              {saving}
+              saveDisabled={!canSaveRedisEditor(redisEditor)}
+              onSave={saveRedisKey}
+              onDelete={requestDeleteCurrentResource}
+            />
           {/if}
-          <RedisKeyEditor
-            bind:state={redisEditor}
-            bind:ttlInput={redisEditTTL}
-            {saving}
-            saveDisabled={!canSaveRedisEditor(redisEditor)}
-            onSave={saveRedisKey}
-            onDelete={requestDeleteCurrentResource}
-          />
         </div>
       {:else}
-        <div class="native-database-panel__state">选择左侧键查看详情，或打开 CLI。</div>
+        <div class="start">
+          <strong>DB {selectedRedisDb} · {scanPattern}</strong>
+          <p>选择键查看值和过期时间。MATCH 按游标分批扫描，列表搜索只过滤已加载的键。</p>
+          {#if topGroups.length}
+            <strong>已加载键中数量最多的前缀</strong>
+            {#each topGroups as [path, count]}
+              <button class="prefix" title={path} on:click={() => keyBrowser?.revealPrefix(path)}>
+                <code>{path}</code>
+                <span><i style:width={100 * count / topGroups[0][1] + '%'}></i></span>
+                <b>{count} ›</b>
+              </button>
+            {/each}
+          {/if}
+          <div class="native-database-panel__editor-actions">
+            <button on:click={() => activeTab = 'overview'}>查看内存与命中率</button>
+            <button on:click={() => activeTab = 'cli'}>打开命令行</button>
+          </div>
+        </div>
       {/if}
     </main>
   </div>
@@ -516,9 +600,13 @@
           <option value="list">list</option>
           <option value="set">set</option>
           <option value="zset">zset</option>
+          <option value="stream">stream</option>
         </select>
       </label>
-      <label><span>初始值</span><input bind:value={createKeyValue} /></label>
+      {#if createKeyType === 'stream'}
+        <label><span>首条消息字段名</span><input bind:value={createStreamField} /></label>
+      {/if}
+      <label><span>{createKeyType === 'stream' ? '首条消息字段值' : '初始值'}</span><input bind:value={createKeyValue} /></label>
       <label><span>TTL 秒（可选）</span><input bind:value={createKeyTTL} /></label>
       <div class="native-database-panel__editor-actions">
         <button type="button" on:click={() => { showCreateDialog = false; }}>取消</button>
@@ -526,6 +614,13 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if pendingNavigation}
+  <ConfirmDialog isOpen title="放弃未保存的修改？" message={`切换后将丢失对「${selectedResource}」的修改。`}
+    type="warning" confirmText="放弃修改" cancelText="继续编辑"
+    onConfirm={() => { const next = pendingNavigation; pendingNavigation = null; next(); }}
+    onCancel={() => { pendingNavigation = null; activeTab = 'key'; }} />
 {/if}
 
 <ConfirmDialog
@@ -558,7 +653,7 @@
   .native-database-panel__header-actions { flex: none; }
   p { margin: 0; color: var(--text-secondary); font-size: 12px; }
 
-  .native-database-panel__refresh, .native-database-panel__toolbar button, .native-database-panel__editor-actions button, .native-database-panel__more {
+  .native-database-panel__refresh, .native-database-panel__toolbar button, .native-database-panel__editor-actions button {
     min-height: 32px; padding: 0 12px; border: 1px solid var(--border-primary); border-radius: 5px; background: var(--bg-secondary); cursor: pointer;
   }
   .danger { color: var(--ops-alert); border-color: #fecaca; }
@@ -566,7 +661,6 @@
   .native-database-panel__toolbar label { display: grid; gap: 4px; font-size: 11px; color: var(--text-secondary); }
   .native-database-panel__grow { flex: 1; min-width: 90px; }
   .native-database-panel__toolbar--top { flex-wrap: wrap; }
-  .native-database-panel__resource span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .native-database-panel__db-select { min-width: 95px; }
   .native-database-panel__inspector { font-size: 13px; }
   .native-database-panel__toolbar select, .native-database-panel__toolbar input, .native-database-panel__modal input, .native-database-panel__modal select {
@@ -575,84 +669,35 @@
   .native-database-panel__tabs { display: flex; gap: 4px; padding: 8px 16px 0; background: var(--bg-secondary); }
   .native-database-panel__tabs button { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; color: var(--text-secondary); }
   .native-database-panel__tabs button.active { color: var(--accent-hover); border-bottom: 2px solid var(--accent-hover); }
+  .native-database-panel__body[hidden] { display:none; }
   .native-database-panel__body { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(140px, 28%) minmax(0, 1fr); overflow: hidden; }
   .native-database-panel__list, .native-database-panel__content { overflow: auto; padding: 12px 16px; background: var(--bg-secondary); min-width: 0; }
   .native-database-panel__list { border-right: 1px solid var(--border-primary); }
-  .native-database-panel__tree { margin: 0; padding: 0; list-style: none; }
-  .native-database-panel__key-row { display: flex; align-items: center; gap: 6px; }
-  .native-database-panel__resource { flex: 1; display: flex; width: 100%; min-height: 36px; border: 0; background: transparent; text-align: left; cursor: pointer; padding: 6px 8px; border-radius: 4px; }
-  .native-database-panel__resource.selected { background: var(--accent-subtle); color: var(--accent-hover); }
-  .native-database-panel__state { margin: 8px 0; padding: 12px; border: 1px dashed var(--border-primary); border-radius: 6px; color: var(--text-secondary); font-size: 13px; }
+  .native-database-panel__state { padding: 8px 16px; max-height:80px; overflow:auto; overflow-wrap:anywhere; border-left: 3px solid var(--border-primary); color: var(--text-secondary); font-size: 13px; }
   .native-database-panel__error { border-color: var(--ops-alert); color: var(--ops-alert); }
-  .native-database-panel__success { border-color: #059669; color: var(--accent-hover); }
-  .native-database-panel__warn { color: var(--ops-warn); font-size: 12px; }
-  .native-database-panel__details { display: grid; gap: 10px; }
+  .native-database-panel__success { background:var(--accent-subtle); border-color: #059669; color: var(--accent-hover); }
+  .native-database-panel__details { display: grid; grid-template-columns:minmax(0,1fr); gap: 10px; }
   .native-database-panel__editor-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  .native-database-panel__more { width: 100%; margin-top: 8px; }
-  .redis-cli {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    width: 100%;
-    min-width: 0;
-    max-width: 960px;
-    height: 100%;
-    min-height: 0;
-    box-sizing: border-box;
-  }
-  .redis-cli__hint {
-    margin: 0;
-    color: var(--text-secondary);
-    font-size: 12px;
-    line-height: 1.5;
-  }
-  .redis-cli__hint code {
-    font-size: 11px;
-    padding: 1px 4px;
-    border-radius: 3px;
-    background: var(--bg-tertiary);
-  }
-  .redis-cli__composer {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    flex: 0 0 auto;
-  }
-  .redis-cli__input {
-    display: block;
-    width: 100%;
-    min-width: 0;
-    min-height: 56px;
-    max-height: 140px;
-    box-sizing: border-box;
-    resize: vertical;
-    padding: 10px 12px;
-    border: 1px solid var(--border-primary);
-    border-radius: 6px;
-    background: var(--bg-secondary);
-    color: var(--text-primary);
-    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-  .redis-cli__result {
-    margin: 0;
-    flex: 1 1 auto;
-    min-height: 180px;
-    padding: 12px;
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-primary);
-    border-radius: 6px;
-    overflow: auto;
-    font-size: 12px;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .redis-cli__result--empty {
-    color: var(--text-secondary);
-    display: grid;
-    place-items: center;
-  }
-  pre { margin: 0; padding: 12px; background: var(--bg-tertiary); border-radius: 6px; overflow: auto; font-size: 12px; }
   .native-database-panel__modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: grid; place-items: center; z-index: 80; }
   .native-database-panel__modal-card { width: min(420px, 92vw); background: var(--bg-secondary); border-radius: 10px; padding: 16px; display: grid; gap: 10px; }
   .native-database-panel__modal-card label { display: grid; gap: 4px; font-size: 12px; }
+  .native-database-panel { container: redis / inline-size; }
+  .native-database-panel__body { grid-template-columns: clamp(250px, 30%, 410px) minmax(0,1fr); border-top:1px solid var(--border-primary); }
+  .native-database-panel__list { display:flex; flex-direction:column; overflow:hidden; padding:0; background:var(--bg-tertiary); min-height:0; }
+  .summary { color:var(--text-secondary); font-size:12px; }
+  .draft, .undo { font-size:12px; color:var(--ops-warn); }
+  .undo { background:transparent; border:0; cursor:pointer; color:var(--accent-hover); }
+  .key-bar { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .key-bar strong { flex:1 1 130px; overflow-wrap:anywhere; user-select:text; font-family:ui-monospace,Menlo,monospace; }
+  .prefix { display:grid; grid-template-columns: minmax(0,1fr) 40% auto; align-items:center; text-align:left; gap:12px; font-size:12px; color:var(--accent-hover); cursor:pointer; }
+  .prefix code { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+  .prefix span { background:var(--bg-tertiary); }
+  .prefix i { display:block; height:6px; border-radius:2px; background:var(--ops-signal); }
+  .prefix:hover { text-decoration:underline; }
+  .start { margin:3% auto; max-width:480px; display:grid; gap:12px; overflow-wrap:anywhere; }
+  .native-database-panel__toolbar--top > button:not(.danger) { background:var(--accent-hover); color:var(--bg-input); }
+  @container redis (max-width:560px) {
+    .native-database-panel__body { grid-template-columns:1fr; grid-template-rows: minmax(220px,42%) minmax(220px,1fr); overflow:auto; }
+    .native-database-panel__list { border-bottom:1px solid var(--border-primary); }
+  }
 </style>

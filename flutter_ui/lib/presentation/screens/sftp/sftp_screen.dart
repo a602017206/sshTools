@@ -191,15 +191,15 @@ class _SftpScreenState extends ConsumerState<SftpScreen> {
   Future<void> _upload() async {
     final picked = await FilePicker.platform.pickFiles();
     final file = picked?.files.single;
-    if (file?.path == null) return;
+    if (!mounted || file == null || file.path == null) return;
     await _runBusy(
       () => ref.read(sftpRepositoryProvider).uploadFile(
             _sessionId,
             _currentPath,
-            file!.path!,
+            file.path!,
             file.name,
           ),
-      '已上传 ${file!.name}',
+      '已上传 ${file.name}',
     );
   }
 

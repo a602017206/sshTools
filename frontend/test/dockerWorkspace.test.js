@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clampDockerDetailWidth,
+  containerKey,
   containerSearchText,
+  inspectContainerWithRefresh,
   DEFAULT_DOCKER_DETAIL_WIDTH,
   dockerTransportLabel,
   dockerTransportOf,
@@ -14,6 +16,66 @@ import {
   usedCliFallback,
   visibleContainers
 } from '../src/lib/dockerWorkspace.js';
+
+test('完整 ID 区分短前缀相同的行，兼容旧列表和完整 ID 搜索', () => {
+  const ID = 'f7b8c94ba30a';
+  const a = { ID, FullID: ID + 'a'.repeat(52) };
+  const b = { ID, FullID: ID + 'b'.repeat(52) };
+  assert.equal(containerKey(a), a.FullID);
+  assert.notEqual(containerKey(a), containerKey(b));
+  assert.equal(containerKey({ id: ID }), ID);
+  assert.deepEqual(filterContainersByQuery([a, b], b.FullID), [b]);
+});
+
+test('详情 404 时只对仍在列表里的原 ID 重试一次', async () => {
+  const missing = 'docker: inspect container failed: 404 Not Found: {"message":"No such container: abc"}';
+  const calls = [];
+  const inspect = async id => {
+    calls.push(id);
+    if (calls.length === 1) throw missing;
+    return { Name: 'web' };
+  };
+  const refresh = async () => [{ FullID: 'abc', Status: 'Exited (0)' }];
+  const result = await inspectContainerWithRefresh('abc', inspect, refresh, () => true);
+  assert.equal(result.Name, 'web');
+  assert.deepEqual(calls, ['abc', 'abc']);
+  let attempts = 0;
+  await assert.rejects(inspectContainerWithRefresh('abc', async () => {
+    attempts++;
+    throw new Error(missing);
+  }, refresh, () => true), /No such container/);
+  assert.equal(attempts, 2);
+});
+
+test('原容器消失后不跟随同名新实例，刷新失败不误判删除', async () => {
+  let attempts = 0;
+  const inspect = async () => {
+    attempts++;
+    throw new Error('docker: Error: No such object: old');
+  };
+  for (const list of [[], [{ Name: 'web', FullID: 'new' }]]) {
+    assert.equal(await inspectContainerWithRefresh('old', inspect, async () => list, () => true), null);
+  }
+  await assert.rejects(inspectContainerWithRefresh('old', inspect, async () => undefined, () => true), /No such object/);
+  assert.equal(attempts, 3);
+});
+
+test('无关错误和过期的详情请求不触发自动重试', async () => {
+  for (const msg of ['403 Forbidden', '404 page not found', 'connection refused']) {
+    await assert.rejects(inspectContainerWithRefresh('x', async () => { throw new Error(msg); },
+      () => assert.fail('不应刷新'), () => true), { message: msg });
+  }
+  let current = true;
+  let attempts = 0;
+  await assert.rejects(inspectContainerWithRefresh('x', async () => {
+    attempts++;
+    throw new Error('No such container: x');
+  }, async () => {
+    current = false;
+    return [{ ID: 'x' }];
+  }, () => current), /No such container/);
+  assert.equal(attempts, 1);
+});
 
 test('dockerTransportOf 读取 metadata 并有合理回退', () => {
   assert.equal(dockerTransportOf({ metadata: { transport: 'SSH' } }), 'ssh');

@@ -14,6 +14,7 @@ func TestDriverCatalogReturnsDefaultPortsForInitialJDBCTypes(t *testing.T) {
 		"mysql":       3306,
 		"mariadb":     3306,
 		"duckdb":      0,
+		"h2":          9092,
 		"clickhouse":  8123,
 		"tidb":        4000,
 		"oceanbase":   2881,
@@ -45,7 +46,7 @@ func TestDriverCatalogBootstrapsBuiltinManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list builtin drivers failed: %v", err)
 	}
-	want := []string{"mysql", "postgresql", "sqlite", "oracle", "sqlserver", "dm", "kingbase", "opengauss", "mariadb", "duckdb", "clickhouse"}
+	want := []string{"mysql", "postgresql", "sqlite", "oracle", "sqlserver", "dm", "kingbase", "opengauss", "mariadb", "duckdb", "clickhouse", "h2"}
 	if len(drivers) != len(want) {
 		t.Fatalf("builtin driver count: got %d want %d", len(drivers), len(want))
 	}
@@ -290,5 +291,27 @@ func TestDriverManagerListsDriversWithInstallStatus(t *testing.T) {
 	}
 	if !status["h2"] {
 		t.Fatalf("h2 should be installed")
+	}
+}
+
+func TestDriverCatalogUpgradesOpenGaussDriverEntry(t *testing.T) {
+	root := t.TempDir()
+	catalog := NewDriverCatalogService(filepath.Join(root, "manifest.json"), filepath.Join(root, "drivers"))
+	old := `{"version":6,"drivers":[{"id":"opengauss","profiles":[
+ {"id":"opengauss-6.0.0","version":"6.0.0","driverClass":"org.opengauss.Driver","urlTemplate":"jdbc:opengauss://{host}:{port}/{database}"},
+ {"id":"custom-gauss","version":"custom","driverClass":"custom.Driver"}]}]}`
+	if err := os.WriteFile(catalog.manifestPath, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, profile, err := catalog.GetProfile("opengauss", "opengauss-6.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.DriverClass != "org.postgresql.Driver" || profile.URLTemplate != "jdbc:postgresql://{host}:{port}/{database}" {
+		t.Fatalf("unexpected openGauss connection settings: %s %s", profile.DriverClass, profile.URLTemplate)
+	}
+	assertVerifiedProfileJars(t, profile, []string{"opengauss-jdbc-6.0.0.jar"})
+	if _, custom, err := catalog.GetProfile("opengauss", "custom-gauss"); err != nil || custom.DriverClass != "custom.Driver" {
+		t.Fatalf("lost custom openGauss profile: %v", err)
 	}
 }

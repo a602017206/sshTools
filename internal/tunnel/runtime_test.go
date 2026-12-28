@@ -126,6 +126,18 @@ func TestRuntimeSingleRuleFailureIsIsolated(t *testing.T) {
 	if !running["r1"] || running["r2"] {
 		t.Fatalf("应只有 r1 运行: %+v", state.Rules)
 	}
+	if len(state.Rules) != 2 || state.Rules[1].Rule.ID != "r2" || state.Rules[1].Error == "" {
+		t.Fatalf("首次监听失败的规则应保留在原位置并显示错误: %+v", state.Rules)
+	}
+	occupied.Close()
+	if err := rt.StartRule(tunnel, "r2"); err != nil {
+		t.Fatal(err)
+	}
+	state = rt.State(tunnel)
+	if len(state.Rules) != 2 || !state.Rules[0].Running || !state.Rules[1].Running ||
+		state.Rules[1].Rule.ID != "r2" || state.Rules[1].Error != "" {
+		t.Fatalf("重试应恢复原规则，并清除监听错误: %+v", state.Rules)
+	}
 }
 
 func TestRuntimeMissingServerConfig(t *testing.T) {

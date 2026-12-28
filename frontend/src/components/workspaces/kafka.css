@@ -1,0 +1,33 @@
+.kafka-desk .db-top { gap: 0 18px; padding: 0 16px; min-height: 54px; }
+.kafka-desk .db-identity { flex: 1 1 140px; min-height: 48px; }
+.kafka-desk .db-identity strong { font-size: 15px; font-weight: 670; }
+.kafka-desk .db-identity .db-muted { padding: 2px 7px; color: var(--teal); background: var(--accent-subtle); border-radius: 5px; font-size: 11px; }
+.kf-nav { align-self: stretch; min-width: 0; overflow-x: auto; gap: 5px; }
+.kafka-desk .kf-nav button:not(.cm-button) {
+  flex: none; padding: 0 13px; min-height: 42px; font-size: 13px; font-weight: 560;
+  background: transparent; color: var(--muted); border: none; border-radius: 0; align-self: stretch; position: relative;
+}
+.kafka-desk .kf-nav button.current:not(.cm-button) { color: var(--teal); box-shadow: inset 0 -2px var(--accent-primary); background: linear-gradient(transparent 10%,var(--accent-subtle)); }
+.kafka-desk .db-main .route { padding:13px 17px; background:var(--bg-hover); border-bottom:1px solid var(--line); }
+.kafka-desk .route > strong { font:600 14px var(--mono); }
+.kafka-desk .db-main .kf-work { gap:14px; padding:18px; }
+.kafka-desk .kf-work .db-empty { display:grid; justify-items:center; align-content:center; gap:9px; min-height:220px; border:1px dashed var(--line); border-radius:10px; background:var(--bg-hover); }
+.kafka-desk .kf-work .db-empty svg { color:var(--teal); }
+.kafka-desk .kf-work .db-empty p:first-of-type { font-size:15px; font-weight:610; color:var(--ink); }
+.kafka-desk .kf-work.kf-editor { max-width:1100px; }
+.kafka-desk .kf-editor textarea { background:var(--kf-panel); }
+.kafka-desk .kf-detail { border-radius:9px; padding:12px; }
+.kafka-desk .records { border:1px solid var(--line); border-radius:9px; }
+.kf-read-info {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px 18px; padding:11px 14px;
+  color:var(--muted); background:var(--bg-hover); border-radius:9px; font-size:12px;
+}
+.kf-read-info strong { color:var(--ink); margin-left:4px; font-weight:600; }
+@container db (min-width:850px) {
+  .kafka-desk .records .record { grid-template-columns:74px minmax(62px,18%) minmax(62px,17%) 52px minmax(0,1fr); }
+}
+@container db (width < 850px) {
+  .kafka-desk .record .kf-key-col { display:none; }
+}
+.kafka-desk .records summary.record { padding-block:12px; }
+.kafka-desk button.db-primary { background:var(--accent-primary); color:var(--bg-secondary); }

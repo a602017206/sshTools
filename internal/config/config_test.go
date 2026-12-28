@@ -294,6 +294,7 @@ func TestUpdateSettingsPersistsSessionLogFields(t *testing.T) {
 		"session_log_enabled":               false,
 		"session_log_retention_days":        float64(7),
 		"session_log_redact_enabled":        false,
+		"hide_ops_commands":                 true,
 		"command_suggest_enabled":           false,
 		"command_suggest_limit":             float64(12),
 		"command_suggest_tab_accept":        true,
@@ -317,6 +318,9 @@ func TestUpdateSettingsPersistsSessionLogFields(t *testing.T) {
 	}
 	if s.SessionLogRedactEnabled {
 		t.Fatal("expected SessionLogRedactEnabled false")
+	}
+	if !s.HideOpsCommands {
+		t.Fatal("expected hidden operations command button")
 	}
 	if s.CommandSuggestEnabled {
 		t.Fatal("expected CommandSuggestEnabled false")
@@ -345,5 +349,72 @@ func newDiskTestConfigManager(configPath string) *ConfigManager {
 			Connections: []ConnectionConfig{},
 			Settings:    DefaultSettings(),
 		},
+	}
+}
+
+func TestWorkspaceAppearance(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"settings":{"theme":"light"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cm := newDiskTestConfigManager(path)
+	if err := cm.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.GetSettings(); got.WorkspaceStyle != "classic" || got.AmbientEffects || got.Theme != "light" {
+		t.Fatal("旧版配置应保留明暗设置并默认关闭动效")
+	}
+	for _, style := range []string{"aurora", "alpine", "blueprint", "sunset", "classic"} {
+		if err := cm.UpdateSettings(map[string]interface{}{"workspace_style": style, "ambient_effects": true}); err != nil {
+			t.Fatal(err)
+		}
+		cm = newDiskTestConfigManager(path)
+		if err := cm.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cm.GetSettings(); got.WorkspaceStyle != style || !got.AmbientEffects {
+			t.Fatalf("未能恢复风格 %s 和动效", style)
+		}
+	}
+	if err := cm.UpdateSettings(map[string]interface{}{"workspace_style": "unknown", "ambient_effects": false}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.GetSettings(); got.WorkspaceStyle != "classic" || got.AmbientEffects {
+		t.Fatal("应回退到经典并关闭动效")
+	}
+}
+
+func TestWorkspaceGlassSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"settings":{"theme":"light"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cm := newDiskTestConfigManager(path)
+	if err := cm.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.GetSettings(); got.TerminalTransparency != 24 || got.TerminalBlur != 8 || got.PanelTransparency != 16 || got.PanelBlur != 10 {
+		t.Fatal("旧配置应加载工作区背景默认值")
+	}
+	if err := cm.UpdateSettings(map[string]interface{}{
+		"terminal_transparency": 0.0, "terminal_blur": 21.0,
+		"panel_transparency": 34, "panel_blur": 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cm = newDiskTestConfigManager(path)
+	if err := cm.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.GetSettings(); got.TerminalTransparency != 0 || got.TerminalBlur != 21 || got.PanelTransparency != 34 || got.PanelBlur != 0 {
+		t.Fatal("两组设置及零值应原样保存")
+	}
+	if err := cm.UpdateSettings(map[string]interface{}{
+		"terminal_transparency": 112.0, "terminal_blur": -3, "panel_blur": 77,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.GetSettings(); got.TerminalTransparency != 100 || got.TerminalBlur != 0 || got.PanelTransparency != 34 || got.PanelBlur != 32 {
+		t.Fatal("应限制越界设置，保留未更新字段")
 	}
 }

@@ -47,7 +47,7 @@ test('resolveNativeWorkspaceKind 按类型映射到独立工作区', () => {
   assert.equal(resolveNativeWorkspaceKind('kafka'), 'kafka');
   assert.equal(resolveNativeWorkspaceKind('rocketmq'), 'kafka');
   assert.equal(resolveNativeWorkspaceKind('rabbitmq'), 'kafka');
-  assert.equal(resolveNativeWorkspaceKind('mongodb'), 'generic');
+  assert.equal(resolveNativeWorkspaceKind('mongodb'), 'mongodb');
   assert.equal(resolveNativeWorkspaceKind('cassandra'), 'generic');
   assert.equal(resolveNativeWorkspaceKind(''), 'generic');
   assert.equal(resolveNativeWorkspaceKind(null), 'generic');

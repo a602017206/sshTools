@@ -19,10 +19,15 @@
   } from '../../wailsjs/go/main/App.js';
   import { jdbcProfileActionState } from '../lib/jdbcDriverProfileState.js';
   import { jdbcDriverRemovalConfirmation } from '../lib/jdbcDriverRemovalState.js';
-  import { jdbcProducts } from '../lib/jdbcProducts.js';
+  import { filterDrivers, visibleDriver } from '../lib/jdbcDriverCatalog.js';
+  import CopyValue from './ui/CopyValue.svelte';
   import { JDBC_DRIVER_CATEGORIES, categoryLabel } from '../lib/databaseTypeCatalog.js';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
 
+  // 原生驱动只参与设置页展示和筛选，不写入 JDBC 清单。
+  const mongo = { id: 'native-mongodb', name: 'MongoDB', category: 'document_cache_search', installed: true, builtin: true };
+  const categories = [...JDBC_DRIVER_CATEGORIES, { id: mongo.category, label: '文档数据库' }];
+  const driverStatus = driver => driver.builtin ? '已内置' : driver.installed ? '已安装' : '未安装';
   let drivers = [];
   let runtimeStatus = null;
   let agentStatus = null;
@@ -35,6 +40,7 @@
   let activeTaskMessage = '';
   let errorMessage = '';
   let errorCode = '';
+  let errorProfile = null;
   let rawError = '';
   let showRawError = false;
   let resourcePath = '';
@@ -48,21 +54,9 @@
   let agentLogCopyStatus = '';
   let pendingRemoval = null;
 
-  $: filteredDrivers = drivers.filter((driver) => {
-    const compatible = jdbcProducts.filter(item => item.driver === driver.id).map(item => item.label).join(' ');
-    const text = `${compatible} ${driver.name || ''} ${driver.id || ''} ${driver.category || ''}`.toLowerCase();
-    const matchesSearch = text.includes(search.trim().toLowerCase());
-    const matchesFilter =
-      filter === 'all' ||
-      (filter === 'installed' && driver.installed) ||
-      (filter === 'missing' && !driver.installed);
-    const matchesCategory =
-      categoryFilter === 'all' ||
-      String(driver.category || 'relational').toLowerCase() === categoryFilter;
-    return matchesSearch && matchesFilter && matchesCategory;
-  });
+  $: filteredDrivers = filterDrivers(drivers, search, filter, categoryFilter);
 
-  $: categoryCounts = JDBC_DRIVER_CATEGORIES.reduce((acc, category) => {
+  $: categoryCounts = categories.reduce((acc, category) => {
     if (category.id === 'all') {
       acc[category.id] = drivers.length;
       return acc;
@@ -73,15 +67,11 @@
     return acc;
   }, {});
 
-  $: selectedDriver =
-    drivers.find((driver) => driver.id === selectedDriverId) ||
-    filteredDrivers[0] ||
-    drivers[0] ||
-    null;
+  $: selectedDriver = visibleDriver(filteredDrivers, selectedDriverId);
 
   $: profiles = selectedDriver?.profiles || [];
   $: selectedProfile =
-    profiles.find((profile) => profile.id === selectedProfileId) ||
+    profiles.find((profile) => selectedDriverId === selectedDriver?.id && profile.id === selectedProfileId) ||
     profiles.find((profile) => profile.version === selectedDriver?.recommendedVersion) ||
     profiles[0] ||
     null;
@@ -119,13 +109,19 @@
         GetJDBCRuntimeStatus(),
         GetJDBCAgentStatus()
       ]);
-      drivers = driverList || [];
+      drivers = [...(driverList || []), mongo];
       runtimeStatus = runtime;
       agentStatus = agent;
       if (!selectedDriverId && drivers.length > 0) {
         selectedDriverId = drivers[0].id;
       }
     });
+  }
+
+  function clearFilters() {
+    search = '';
+    filter = 'all';
+    categoryFilter = 'all';
   }
 
   function selectDriver(driver) {
@@ -135,6 +131,7 @@
   }
 
   async function runTask(message, task) {
+    const taskProfile = selectedProfile;
     isBusy = true;
     activeTaskMessage = message;
     errorMessage = '';
@@ -146,6 +143,7 @@
       await task();
     } catch (error) {
       rawError = error?.message || String(error);
+      errorProfile = taskProfile;
       errorCode = parseJDBCErrorCode(rawError);
       errorMessage = jdbcErrorLabel(errorCode);
     } finally {
@@ -350,27 +348,38 @@
 
 <div class="jdbc-manager">
   <header class="jdbc-manager__status">
-    <div>
-      <div class="jdbc-manager__eyebrow">JRE</div>
-      <div class="jdbc-manager__status-title">{runtimeLabel(runtimeStatus?.kind)}</div>
-      <div class="jdbc-manager__status-meta">{runtimeStatus?.javaPath || '未找到可用 Java 运行时'}</div>
+    <div class="runtime-row">
+      <div class="status-item">
+        <strong>Java 环境</strong>
+        <span>{runtimeLabel(runtimeStatus?.kind)}</span>
+      </div>
+      <div class="jdbc-manager__status-actions">
+        <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={useManagedRuntime}>托管 JRE</button>
+        <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={importRuntimeArchive}>导入 JRE</button>
+        <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={chooseJavaRuntime}>系统 Java</button>
+      </div>
     </div>
-    <div>
-      <div class="jdbc-manager__eyebrow">Agent</div>
-      <div class="jdbc-manager__status-title">{agentStatusLabel}</div>
-      <div class="jdbc-manager__status-meta">{agentStatus?.lastError || '本地 gRPC 子进程'}</div>
-      {#if statusPollError}
-        <div class="jdbc-manager__status-warning">状态刷新失败</div>
-      {/if}
+    <div class="runtime-row">
+      <div class="status-item">
+        <strong>JDBC Agent</strong>
+        <span class="agent-state" class:running={agentStatus?.state === 'running' && !statusPollError}
+          class:failed={agentStatus?.state === 'failed' || !!statusPollError}>
+          {statusPollError ? '状态刷新失败' : agentStatusLabel}
+        </span>
+      </div>
+      <div class="jdbc-manager__status-actions">
+        <button type="button" class="jdbc-manager__button" on:click={openAgentLog}>查看日志</button>
+        <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={loadData}>刷新</button>
+        <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={restartAgent}>重启 Agent</button>
+      </div>
     </div>
-    <div class="jdbc-manager__status-actions">
-      <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={useManagedRuntime}>托管 JRE</button>
-      <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={importRuntimeArchive}>导入 JRE</button>
-      <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={chooseJavaRuntime}>系统 Java</button>
-      <button type="button" class="jdbc-manager__button" on:click={openAgentLog}>查看日志</button>
-      <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={loadData}>刷新</button>
-      <button type="button" class="jdbc-manager__button jdbc-manager__button--primary" disabled={isBusy} on:click={restartAgent}>重启 agent</button>
+    <div class="runtime-path">
+      <code>{runtimeStatus?.javaPath || '未找到可用 Java 运行时'}</code>
+      {#if runtimeStatus?.javaPath}<CopyValue text={runtimeStatus.javaPath} label="复制路径" />{/if}
     </div>
+    {#if agentStatus?.lastError}
+      <div class="agent-error" role="alert">{agentStatus.lastError}</div>
+    {/if}
   </header>
 
   {#if errorMessage}
@@ -381,10 +390,10 @@
           <button type="button" disabled={isBusy} on:click={useManagedRuntime}>安装 JRE</button>
           <button type="button" disabled={isBusy} on:click={importRuntimeArchive}>导入 JRE</button>
           <button type="button" disabled={isBusy} on:click={chooseJavaRuntime}>选择系统 Java</button>
-        {:else if errorCode === 'DRIVER_MISSING'}
+        {:else if errorCode === 'DRIVER_MISSING' && selectedProfile && selectedProfile === errorProfile}
           <button type="button" disabled={isBusy} on:click={installSelected}>安装推荐驱动</button>
           <button type="button" disabled={isBusy} on:click={importOfflinePackage}>导入离线包</button>
-        {:else if errorCode === 'DRIVER_INVALID'}
+        {:else if errorCode === 'DRIVER_INVALID' && selectedProfile && selectedProfile === errorProfile}
           <button type="button" disabled={isBusy} on:click={installSelected}>重新安装</button>
           <button type="button" on:click={() => showResource(selectedProfile?.installPath || '~/.sshtools/drivers')}>查看文件</button>
           <button type="button" disabled={isBusy} on:click={removeSelected}>删除</button>
@@ -407,131 +416,144 @@
   {/if}
 
   <div class="jdbc-manager__body">
-    <nav class="jdbc-manager__categories" aria-label="驱动分类">
-      {#each JDBC_DRIVER_CATEGORIES as category}
-        <button
-          type="button"
-          class="jdbc-manager__category"
-          class:active={categoryFilter === category.id}
-          on:click={() => (categoryFilter = category.id)}
-        >
-          <span>{category.label}</span>
-          <small>{categoryCounts[category.id] || 0}</small>
-        </button>
-      {/each}
-      <p class="jdbc-manager__category-hint">搜索兼容产品可找到共用的 MySQL 或 PostgreSQL 驱动。消息队列使用内置连接。</p>
-    </nav>
-
-    <aside class="jdbc-manager__list">
+    <aside class="jdbc-manager__list" aria-label="驱动目录">
       <div class="jdbc-manager__filters">
-        <input bind:value={search} class="jdbc-manager__search" placeholder="搜索驱动名称、类型、版本…" />
+        <select aria-label="驱动分类" bind:value={categoryFilter}>
+          {#each categories as category}
+            <option value={category.id}>{category.label}（{categoryCounts[category.id] || 0}）</option>
+          {/each}
+        </select>
+        <input type="search" bind:value={search} aria-label="搜索驱动" placeholder="搜索驱动、兼容产品或版本" />
         <div class="jdbc-manager__segments">
-          <button type="button" class:active={filter === 'all'} on:click={() => (filter = 'all')}>全部</button>
-          <button type="button" class:active={filter === 'installed'} on:click={() => (filter = 'installed')}>已安装</button>
-          <button type="button" class:active={filter === 'missing'} on:click={() => (filter = 'missing')}>未安装</button>
+          {#each [['all', '全部'], ['installed', '已安装'], ['missing', '未安装']] as [id, label]}
+            <button type="button" aria-pressed={filter === id} on:click={() => filter = id}>{label}</button>
+          {/each}
         </div>
+        {#if selectedDriver}
+          <select class="compact-driver" aria-label="选择驱动" value={selectedDriver.id}
+            on:change={event => selectDriver(filteredDrivers.find(d => d.id === event.currentTarget.value))}>
+            {#each filteredDrivers as driver}
+              <option value={driver.id}>{driver.name} · {driverStatus(driver)}</option>
+            {/each}
+          </select>
+        {/if}
       </div>
-
       <div class="jdbc-manager__driver-list">
-        {#each filteredDrivers as driver}
-          <button
-            type="button"
-            class="jdbc-manager__driver"
-            class:active={driver.id === selectedDriver?.id}
-            on:click={() => selectDriver(driver)}
-          >
+        {#each filteredDrivers as driver (driver.id)}
+          <button type="button" class="jdbc-manager__driver" aria-pressed={driver.id === selectedDriver?.id}
+            on:click={() => selectDriver(driver)}>
             <span>
               <strong>{driver.name}</strong>
-              <small>{categoryLabel(driver.category || 'relational')} · {driver.id} · 推荐 {driver.recommendedVersion || '未指定'}</small>
+              <small>{driver.builtin ? '文档数据库 · 原生连接' : categoryLabel(driver.category || 'relational') + ' · ' + (driver.recommendedVersion || '未指定')}</small>
             </span>
-            <em class:installed={driver.installed}>{driver.installed ? '已安装' : '未安装'}</em>
+            <em class:installed={driver.installed}>{driverStatus(driver)}</em>
           </button>
         {/each}
       </div>
     </aside>
 
-    <section class="jdbc-manager__detail">
-      {#if selectedDriver}
-        <div class="jdbc-manager__detail-head">
-          <div>
-            <div class="jdbc-manager__eyebrow">驱动详情</div>
-            <h3>{selectedDriver.name}</h3>
-            <p>{selectedDriver.id} · 推荐版本 {selectedDriver.recommendedVersion || '未指定'}</p>
-          </div>
-          <div class="jdbc-manager__detail-actions">
-            {#if selectedProfileActions.canValidate}
-              <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={validateSelected}>校验</button>
-              <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={installSelected}>重新安装</button>
-              <button type="button" class="jdbc-manager__button jdbc-manager__button--danger" disabled={isBusy} on:click={removeSelected}>卸载</button>
-            {:else}
-              <button type="button" class="jdbc-manager__button jdbc-manager__button--primary" disabled={isBusy} on:click={installSelected}>安装</button>
-              <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={importOfflinePackage}>导入离线包</button>
-            {/if}
-          </div>
-        </div>
-
-        <div class="jdbc-manager__profile-row">
-          {#each profiles as profile}
-            <button
-              type="button"
-              class="jdbc-manager__profile"
-              class:active={profile.id === selectedProfile?.id}
-              on:click={() => (selectedProfileId = profile.id)}
-            >
-              <span>{profile.version}</span>
-              <small>{profile.installed ? '已安装' : '可用 profile'}</small>
-            </button>
-          {/each}
-        </div>
-
-        {#if selectedProfile}
-          <div class="jdbc-manager__grid">
-            <div class="jdbc-manager__field">
-              <span>Driver class</span>
-              <code>{selectedProfile.driverClass}</code>
+    {#key selectedDriver?.id}
+      <section class="jdbc-manager__detail">
+        {#if selectedDriver}
+          <div class="jdbc-manager__detail-head">
+            <div>
+              <h3>{selectedDriver.name}</h3>
+              {#if selectedDriver.builtin}
+                <p>已内置 MongoDB 原生驱动，无需安装 JRE 或 JAR 文件。</p>
+              {:else}
+                <p>{categoryLabel(selectedDriver.category || 'relational')} · 推荐版本 {selectedDriver.recommendedVersion || '未指定'}</p>
+              {/if}
             </div>
-            <div class="jdbc-manager__field">
-              <span>URL template</span>
-              <code>{selectedProfile.urlTemplate}</code>
-            </div>
-            <div class="jdbc-manager__field">
-              <span>默认端口</span>
-              <strong>{selectedProfile.defaultPort}</strong>
-            </div>
-            <div class="jdbc-manager__field">
-              <span>JRE 要求</span>
-              <strong>{selectedProfile.jre}</strong>
+            <div class="jdbc-manager__detail-actions">
+              {#if selectedProfile && selectedProfileActions.canValidate}
+                <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={validateSelected}>校验</button>
+                <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={installSelected}>重新安装</button>
+                <button type="button" class="jdbc-manager__button jdbc-manager__button--danger" disabled={isBusy} on:click={removeSelected}>卸载</button>
+              {:else if selectedProfile}
+                <button type="button" class="jdbc-manager__button jdbc-manager__button--primary" disabled={isBusy} on:click={installSelected}>安装</button>
+                <button type="button" class="jdbc-manager__button" disabled={isBusy} on:click={importOfflinePackage}>导入离线包</button>
+              {/if}
             </div>
           </div>
 
-          <div class="jdbc-manager__section">
-            <h4>Jar 文件</h4>
-            {#each selectedProfile.jars || [] as jar}
-              <div class="jdbc-manager__jar">
-                <span>{jar.name}</span>
-                <code>{jar.sha256 || '未提供 checksum'}</code>
-              </div>
-            {/each}
-          </div>
-
-          <div class="jdbc-manager__section">
-            <h4>高级配置</h4>
-            {#if selectedProfile.properties?.length}
-              {#each selectedProfile.properties as prop}
-                <div class="jdbc-manager__prop">
-                  <span>{prop.name}</span>
-                  <small>{prop.required ? '必填' : '可选'} · 默认 {prop.defaultValue || '无'}</small>
+          {#if selectedDriver.builtin}
+            <div class="jdbc-manager__section">
+              <dl class="driver-fields">
+                <div><dt>连接方式</dt><dd>添加连接 → 数据库 → MongoDB</dd></div>
+                <div><dt>认证方式</dt><dd>无认证或用户名和密码</dd></div>
+                <div><dt>默认端口</dt><dd><code>27017</code></dd><dt>认证库</dt><dd><code>admin</code></dd></div>
+              </dl>
+            </div>
+            <div class="jdbc-manager__section">
+              <h4>文档操作</h4>
+              <p>连接后可切换数据库、搜索集合，使用扩展 JSON 筛选和排序，查看、新增、编辑或删除单条文档。</p>
+            </div>
+          {:else if selectedProfile}
+            <div class="jdbc-manager__profile-row">
+              <h4>驱动版本</h4>
+              {#each profiles as profile}
+                <button type="button" class="jdbc-manager__profile" aria-pressed={profile.id === selectedProfile.id}
+                  on:click={() => { selectedDriverId = selectedDriver.id; selectedProfileId = profile.id; }}>
+                  {profile.version}
+                  <small>{profile.installed ? '已安装' : '未安装'}</small>
+                </button>
+              {/each}
+            </div>
+            <dl class="driver-fields">
+              {#each [['驱动类', selectedProfile.driverClass], ['连接模板', selectedProfile.urlTemplate]] as [label, value]}
+                <div>
+                  <dt>{label}</dt>
+                  <dd><code>{value || '—'}</code>{#if value}<CopyValue text={value} />{/if}</dd>
                 </div>
               {/each}
+              <div>
+                <dt>默认端口</dt><dd><code>{selectedProfile.defaultPort || '—'}</code></dd>
+                <dt>JRE 要求</dt><dd><code>{selectedProfile.jre || '—'}</code></dd>
+              </div>
+            </dl>
+            <div class="jdbc-manager__section">
+              <h4>JAR 文件</h4>
+              {#each selectedProfile.jars || [] as jar}
+                <div class="jdbc-manager__jar">
+                  <strong>{jar.name}</strong>
+                  <div class="checksum">
+                    <span>SHA-256</span>
+                    <code>{jar.sha256 || '未提供校验值'}</code>
+                    {#if jar.sha256}<CopyValue text={jar.sha256} />{/if}
+                  </div>
+                </div>
+              {:else}
+                <p>暂无文件</p>
+              {/each}
+            </div>
+            <div class="jdbc-manager__section">
+              <h4>高级配置</h4>
+              {#if selectedProfile.properties?.length}
+                {#each selectedProfile.properties as prop}
+                  <div class="jdbc-manager__prop">
+                    <span>{prop.name}</span>
+                    <small>{prop.required ? '必填' : '可选'} · 默认 {prop.defaultValue || '无'}</small>
+                  </div>
+                {/each}
+              {:else}
+                <p>当前版本没有额外属性。</p>
+              {/if}
+            </div>
+          {:else}
+            <p>暂无可用版本</p>
+          {/if}
+        {:else}
+          <div class="jdbc-manager__empty">
+            {#if drivers.length}
+              没有符合条件的驱动
+              <button type="button" class="jdbc-manager__button" on:click={clearFilters}>清空筛选</button>
             {:else}
-              <div class="jdbc-manager__empty">当前 profile 没有额外属性。</div>
+              {isBusy ? '正在加载驱动…' : '没有可显示的 JDBC 驱动。'}
             {/if}
           </div>
         {/if}
-      {:else}
-        <div class="jdbc-manager__empty">没有可显示的 JDBC 驱动。</div>
-      {/if}
-    </section>
+      </section>
+    {/key}
   </div>
 
   {#if showAgentLog}
@@ -581,91 +603,71 @@
 
 <style>
   .jdbc-manager {
+    container: manager / inline-size;
+    height: 100%;
+    min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 14px;
     color: var(--text-primary);
+    font-size: 13px;
+    line-height: 1.5;
+    --line: var(--border-primary);
+    --muted: var(--text-secondary);
+    --selection: color-mix(in srgb, var(--accent-primary) 9%, var(--bg-secondary));
   }
-
-  .jdbc-manager__status,
-  .jdbc-manager__body,
-  .jdbc-manager__detail,
-  .jdbc-manager__list {
-    border: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    border-radius: 8px;
+  .jdbc-manager code {
+    font: 12px/1.65 var(--terminal-font-family);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    user-select: text;
   }
-
   .jdbc-manager__status {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-    gap: 16px;
-    padding: 14px;
-    align-items: center;
-  }
-
-  .jdbc-manager__eyebrow {
-    color: var(--text-tertiary);
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-  }
-
-  .jdbc-manager__status-title {
-    color: var(--text-primary);
-    font-size: 14px;
-    font-weight: 700;
-  }
-
-  .jdbc-manager__status-meta {
-    color: var(--text-tertiary);
-    font-size: 12px;
-    overflow-wrap: anywhere;
-  }
-
-  .jdbc-manager__status-warning {
-    color: #b45309;
-    font-size: 11px;
-    margin-top: 2px;
-  }
-
-  .jdbc-manager__status-actions,
-  .jdbc-manager__detail-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    justify-content: flex-end;
-  }
-
-  .jdbc-manager__button {
-    min-height: 32px;
-    padding: 0 12px;
-    border: 1px solid var(--border-primary);
-    border-radius: 7px;
+    flex: none;
+    grid-template-columns: repeat(2, minmax(0,1fr));
+    gap: 10px 20px;
     background: var(--bg-tertiary);
+    padding: 16px 22px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .runtime-row, .status-item, .runtime-path, .jdbc-manager__status-actions, .jdbc-manager__detail-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .runtime-row { justify-content: space-between; }
+  .runtime-row + .runtime-row { border-left: 1px solid var(--line); padding-left: 20px; }
+  .status-item { gap: 10px; }
+  .status-item span { color: var(--muted); font-size: 12px; }
+  .agent-state { display: flex; align-items: center; gap: 6px; }
+  .agent-state::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
+  .agent-state.running, .installed { color: var(--ops-success); }
+  .agent-state.failed, .agent-error { color: var(--ops-alert); }
+  .runtime-path, .agent-error { grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .runtime-path { flex-wrap: nowrap; }
+  .runtime-path code { color: var(--muted); }
+  .jdbc-manager__status-actions { gap: 6px; }
+  .jdbc-manager__button {
+    min-height: 31px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg-secondary);
     color: var(--text-primary);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
+    white-space: nowrap;
   }
-
-  .jdbc-manager__button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
-
-  .jdbc-manager__button--primary {
-    border-color: var(--accent-primary);
-    background: var(--accent-primary);
-    color: white;
-  }
-
-  .jdbc-manager__button--danger {
-    border-color: rgba(220, 38, 38, 0.45);
-    background: rgba(220, 38, 38, 0.1);
-    color: #dc2626;
-  }
-
+  .jdbc-manager__button:hover:enabled { border-color: var(--accent-primary); }
+  .jdbc-manager__button:disabled { cursor: not-allowed; opacity: .55; }
+  .jdbc-manager__button--primary { background: var(--accent-primary); color: white; }
+  .jdbc-manager__button--danger { color: var(--ops-alert); }
+  .jdbc-manager__button--danger:hover:enabled { border-color: currentColor; }
   .jdbc-manager__error {
+    margin: 8px 16px;
+    flex: none;
+    overflow-wrap: anywhere;
     border: 1px solid rgba(220, 38, 38, 0.35);
     border-radius: 8px;
     background: rgba(220, 38, 38, 0.08);
@@ -717,258 +719,98 @@
   }
 
   .jdbc-manager__body {
+    flex: 1;
     display: grid;
-    grid-template-columns: 168px 280px minmax(0, 1fr);
-    min-height: 520px;
-    overflow: hidden;
+    grid-template-columns: clamp(256px, 30%, 312px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    min-height: 340px;
   }
-
-  .jdbc-manager__categories {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 12px 10px;
-    border-right: 1px solid var(--border-primary);
-    background: var(--bg-secondary);
-    overflow: auto;
-  }
-
-  .jdbc-manager__category {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+  .jdbc-manager__list { display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+  .jdbc-manager__filters { padding: 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; border-bottom: 1px solid var(--line); }
+  .jdbc-manager__filters select, .jdbc-manager__filters input {
     width: 100%;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-secondary);
-    padding: 8px 10px;
-    cursor: pointer;
-    text-align: left;
-    font-size: 12px;
-  }
-
-  .jdbc-manager__category.active {
-    background: var(--bg-tertiary);
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .jdbc-manager__category small {
-    color: var(--text-tertiary);
-    font-size: 11px;
-  }
-
-  .jdbc-manager__category-hint {
-    margin: 10px 4px 0;
-    color: var(--text-tertiary);
-    font-size: 10px;
-    line-height: 1.5;
-  }
-
-  .jdbc-manager__list {
-    border-width: 0 1px 0 0;
-    border-radius: 0;
-    display: flex;
-    flex-direction: column;
     min-width: 0;
-  }
-
-  .jdbc-manager__filters {
-    border-bottom: 1px solid var(--border-primary);
-    padding: 12px;
-  }
-
-  .jdbc-manager__search {
-    width: 100%;
-    min-height: 34px;
-    border: 1px solid var(--border-primary);
-    border-radius: 7px;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
     background: var(--bg-input);
     color: var(--text-primary);
-    padding: 0 10px;
-    font-size: 12px;
+    font-size: 13px;
   }
-
+  .jdbc-manager__filters input::placeholder { color: var(--text-tertiary); }
+  .compact-driver { display: none; }
   .jdbc-manager__segments {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 4px;
-    margin-top: 8px;
+    grid-template-columns: repeat(3,1fr);
+    padding: 3px;
+    background: var(--bg-primary);
+    border-radius: 7px;
+    color: var(--muted);
   }
-
-  .jdbc-manager__segments button {
-    min-height: 28px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: var(--bg-tertiary);
-    color: var(--text-secondary);
-    font-size: 11px;
+  .jdbc-manager__segments button { font-size: 12px; border-radius: 5px; padding: 5px 2px; }
+  .jdbc-manager__segments button[aria-pressed=true] {
+    background: var(--bg-elevated);
+    color: var(--accent-hover);
     font-weight: 700;
+    box-shadow: 0 1px 3px var(--line);
   }
-
-  .jdbc-manager__segments button.active {
-    border-color: var(--accent-primary);
-    color: var(--accent-primary);
-    background: var(--accent-subtle);
-  }
-
-  .jdbc-manager__driver-list {
-    overflow-y: auto;
-    padding: 8px;
-  }
-
+  .jdbc-manager__driver-list, .jdbc-manager__detail { overflow: auto; overscroll-behavior: contain; }
+  .jdbc-manager__driver-list { padding: 8px; }
   .jdbc-manager__driver {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
     width: 100%;
+    text-align: left;
+    padding: 10px 12px;
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+  }
+  .jdbc-manager__driver:hover { background: var(--bg-hover); }
+  .jdbc-manager__driver[aria-pressed=true] {
+    background: var(--selection);
+    box-shadow: inset 3px 0 var(--accent-primary);
+  }
+  .jdbc-manager__driver strong { font-size: 14px; }
+  .jdbc-manager__driver[aria-pressed=true] strong { color: var(--accent-hover); }
+  .jdbc-manager__driver small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .jdbc-manager__driver em { font-size: 11px; font-style: normal; white-space: nowrap; }
+  .jdbc-manager__driver em:not(.installed) { color: var(--text-tertiary); }
+  .jdbc-manager__detail { padding: 22px 26px; overflow-wrap: anywhere; container: detail / inline-size; }
+  .jdbc-manager__detail-head, .jdbc-manager__profile-row, .jdbc-manager__prop {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    border: 1px solid transparent;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--text-primary);
-    padding: 10px;
-    text-align: left;
-  }
-
-  .jdbc-manager__driver.active {
-    border-color: var(--accent-primary);
-    background: var(--accent-subtle);
-  }
-
-  .jdbc-manager__driver strong,
-  .jdbc-manager__driver small,
-  .jdbc-manager__driver em {
-    display: block;
-  }
-
-  .jdbc-manager__driver small,
-  .jdbc-manager__driver em {
-    color: var(--text-tertiary);
-    font-size: 11px;
-    font-style: normal;
-  }
-
-  .jdbc-manager__driver em.installed {
-    color: var(--accent-primary);
-  }
-
-  .jdbc-manager__detail {
-    border: 0;
-    border-radius: 0;
-    min-width: 0;
-    padding: 16px;
-  }
-
-  .jdbc-manager__detail-head {
-    display: flex;
-    justify-content: space-between;
-    gap: 16px;
-    border-bottom: 1px solid var(--border-primary);
-    padding-bottom: 14px;
-  }
-
-  .jdbc-manager__detail h3,
-  .jdbc-manager__section h4 {
-    margin: 0;
-    color: var(--text-primary);
-  }
-
-  .jdbc-manager__detail p {
-    margin: 2px 0 0;
-    color: var(--text-tertiary);
-    font-size: 12px;
-  }
-
-  .jdbc-manager__profile-row {
-    display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    padding: 14px 0;
-  }
-
-  .jdbc-manager__profile {
-    border: 1px solid var(--border-primary);
-    border-radius: 7px;
-    background: var(--bg-tertiary);
-    color: var(--text-primary);
-    padding: 8px 10px;
-    text-align: left;
-  }
-
-  .jdbc-manager__profile.active {
-    border-color: var(--accent-primary);
-    background: var(--accent-subtle);
-  }
-
-  .jdbc-manager__profile span,
-  .jdbc-manager__profile small {
-    display: block;
-  }
-
-  .jdbc-manager__profile small {
-    color: var(--text-tertiary);
-    font-size: 11px;
-  }
-
-  .jdbc-manager__grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
-  }
-
-  .jdbc-manager__field,
-  .jdbc-manager__section {
-    border: 1px solid var(--border-primary);
-    border-radius: 8px;
-    background: var(--bg-tertiary);
-    padding: 12px;
-  }
-
-  .jdbc-manager__field span,
-  .jdbc-manager__jar code,
-  .jdbc-manager__prop small {
-    color: var(--text-tertiary);
-    font-size: 11px;
-  }
-
-  .jdbc-manager__field code,
-  .jdbc-manager__field strong {
-    display: block;
-    margin-top: 4px;
-    color: var(--text-primary);
-    font-size: 12px;
-    overflow-wrap: anywhere;
-  }
-
-  .jdbc-manager__section {
-    margin-top: 12px;
-  }
-
-  .jdbc-manager__jar,
-  .jdbc-manager__prop {
-    display: flex;
     justify-content: space-between;
-    gap: 10px;
-    border-top: 1px solid var(--border-secondary);
-    margin-top: 8px;
-    padding-top: 8px;
-    font-size: 12px;
   }
-
-  .jdbc-manager__jar code {
-    max-width: 58%;
-    overflow-wrap: anywhere;
-    text-align: right;
-  }
-
-  .jdbc-manager__empty {
-    color: var(--text-tertiary);
-    font-size: 12px;
-    padding: 12px;
-  }
+  .jdbc-manager__detail h3 { font-size: 21px; font-weight: 700; line-height: 1.3; }
+  .jdbc-manager__detail p, .jdbc-manager__prop small { color: var(--muted); font-size: 12px; margin-top: 5px; }
+  .jdbc-manager__detail h4 { font-size: 13px; font-weight: 650; }
+  .jdbc-manager__profile-row { justify-content: flex-start; padding: 20px 0; }
+  .jdbc-manager__profile-row h4 { margin-right: 5px; }
+  .jdbc-manager__profile { padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; font-weight: 600; }
+  .jdbc-manager__profile small { font-size: 11px; margin-left: 6px; font-weight: 400; }
+  .jdbc-manager__profile[aria-pressed=true] { background: var(--selection); border-color: var(--accent-primary); color: var(--accent-hover); }
+  .driver-fields { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .driver-fields > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); }
+  .driver-fields > div:last-child { grid-template-columns: repeat(2, 96px minmax(0,1fr)); }
+  .driver-fields > div + div { border-top: 1px solid var(--line); }
+  .driver-fields dt, .driver-fields dd, .checksum { display: flex; align-items: center; gap: 10px; }
+  .driver-fields dt, .driver-fields dd { padding: 10px 14px; }
+  .driver-fields dt { background: var(--bg-tertiary); font-size: 12px; color: var(--muted); }
+  .driver-fields dd { justify-content: space-between; }
+  .jdbc-manager__section { margin-top: 20px; }
+  .jdbc-manager__section + .jdbc-manager__section { border-top: 1px solid var(--line); padding-top: 16px; }
+  .jdbc-manager__jar { padding: 10px 0 0; }
+  .jdbc-manager__jar strong { font: 13px/1.6 var(--terminal-font-family); }
+  .checksum { font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .checksum span { white-space: nowrap; }
+  .checksum code { color: var(--muted); font-size: 11px; }
+  .jdbc-manager__prop { margin-top: 8px; }
+  .jdbc-manager__empty { display: grid; justify-items: center; gap: 12px; padding-top: 54px; color: var(--muted); }
 
   .jdbc-manager__log-dialog {
     position: fixed;
@@ -982,13 +824,15 @@
   }
 
   .jdbc-manager__log-panel {
+    min-height: 0;
+    overflow: auto;
     width: min(860px, 100%);
     max-height: min(680px, calc(100vh - 48px));
     display: flex;
     flex-direction: column;
     border: 1px solid var(--border-primary);
     border-radius: 8px;
-    background: var(--bg-secondary);
+    background: var(--bg-elevated);
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
     padding: 16px;
   }
@@ -1034,7 +878,7 @@
 
   .jdbc-manager__log-content {
     flex: 1;
-    min-height: 260px;
+    min-height: 0;
     overflow: auto;
     margin: 12px 0 0;
     border: 1px solid var(--border-primary);
@@ -1072,23 +916,39 @@
     text-align: right;
   }
 
-  @media (max-width: 900px) {
-    .jdbc-manager__status,
-    .jdbc-manager__body,
-    .jdbc-manager__grid {
-      grid-template-columns: 1fr;
-    }
-
-    .jdbc-manager__list {
-      border-width: 0 0 1px 0;
-    }
-
-    .jdbc-manager__detail-head {
-      flex-direction: column;
-    }
-
-    .jdbc-manager__log-header {
-      flex-direction: column;
-    }
+  .jdbc-manager__log-header { flex-wrap: wrap; }
+  @container manager (max-width: 950px) {
+    .jdbc-manager__status { grid-template-columns: minmax(0,1fr); padding: 12px 16px; gap: 8px; }
+    .runtime-row + .runtime-row { padding-left: 0; border: 0; grid-row: 3; }
+    .jdbc-manager__detail { padding: 18px; }
+  }
+  @container manager (max-width: 660px) {
+    .jdbc-manager__body { display: block; flex: none; min-height: 0; }
+    .jdbc-manager__list { border-right: 0; }
+    .jdbc-manager__filters { grid-template-columns: repeat(2,minmax(0,1fr)); padding: 12px; }
+    .jdbc-manager__driver-list { display: none; }
+    .compact-driver { display: block; }
+    .jdbc-manager__detail { overflow: visible; padding: 16px 12px; }
+    .jdbc-manager__status { padding: 12px; }
+  }
+  @container manager (max-width: 450px) {
+    .jdbc-manager__filters { grid-template-columns: minmax(0,1fr); gap: 7px; }
+    .jdbc-manager__log-dialog { padding: 10px; }
+    .jdbc-manager__log-panel { padding: 10px; }
+    .jdbc-manager__button { padding-inline: 9px; }
+    .runtime-path { flex-wrap: wrap; }
+    .runtime-row + .runtime-row { border-top: 1px solid var(--line); padding-top: 10px; }
+  }
+  @container detail (max-width: 485px) {
+    .driver-fields > div { grid-template-columns: 76px minmax(0, 1fr); }
+    .driver-fields > div:last-child { grid-template-columns: repeat(2,76px minmax(0,1fr)); }
+    .driver-fields dt, .driver-fields dd { padding: 8px 10px; }
+    .jdbc-manager__profile-row { padding: 14px 0; }
+  }
+  @container detail (max-width: 380px) {
+    .driver-fields > div, .driver-fields > div:last-child { grid-template-columns: minmax(0,1fr); }
+    .driver-fields dt, .driver-fields dd { padding: 7px 10px; }
+    .checksum { flex-wrap: wrap; gap: 4px; }
+    .checksum code { flex-basis: 100%; }
   }
 </style>

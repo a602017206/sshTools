@@ -108,12 +108,12 @@ func (c TableChangeSet) qualifiedTable(cfg config.DatabaseConfig) (string, bool,
 	var scope string
 	pg := false
 	switch cfg.DBType {
-	case "mysql", "mariadb", "tidb", "oceanbase":
+	case "mysql", "mariadb", "percona", "tidb", "oceanbase":
 		scope = c.Database
 		if scope == "" {
 			scope = cfg.Database
 		}
-	case "postgresql", "kingbase", "opengauss", "cockroachdb", "yugabytedb":
+	case "postgresql", "kingbase", "opengauss", "timescaledb", "cockroachdb", "yugabytedb":
 		if c.Database != "" && c.Database != cfg.Database {
 			return "", false, fmt.Errorf("请直接连接目标数据库后再写入")
 		}

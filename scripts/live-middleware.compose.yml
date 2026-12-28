@@ -1,0 +1,62 @@
+# 仅供隔离回归，使用 scripts/test-live-middleware.sh 启动和清理。
+services:
+  redis:
+    image: redis:7.4-alpine
+    ports: ["127.0.0.1:16379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 20
+  elasticsearch:
+    image: elasticsearch:8.17.10
+    ports: ["127.0.0.1:19200:9200"]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ingest.geoip.downloader.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s"]
+      interval: 3s
+      retries: 45
+  kafka:
+    image: apache/kafka:3.9.1
+    ports: ["127.0.0.1:19092:19092", "127.0.0.1:19093:19093"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093,AUTH://:19093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:19092,AUTH://127.0.0.1:19093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,AUTH:SASL_PLAINTEXT
+      KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-256
+      KAFKA_LISTENER_NAME_AUTH_SCRAM___SHA___256_SASL_JAAS_CONFIG: org.apache.kafka.common.security.scram.ScramLoginModule required;
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/19092'"]
+      interval: 3s
+      retries: 35
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    ports: ["127.0.0.1:15673:5672", "127.0.0.1:15672:15672"]
+    environment:
+      RABBITMQ_DEFAULT_USER: workbench
+      RABBITMQ_DEFAULT_PASS: ${QA_RABBIT_PASSWORD:?}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      retries: 24
+  probe:
+    image: redis:7.4-alpine
+    entrypoint: ["/bin/sh", "-c", "echo qa-stdout && echo qa-stderr >&2 && exec sleep 3600"]
+    volumes: ["probe:/data"]
+  tty:
+    image: redis:7.4-alpine
+    tty: true
+    # 桌面测试先于 compose down 删除此容器，覆盖镜像的匿名卷以免留下空卷。
+    tmpfs: ["/data"]
+    entrypoint: ["/bin/sh", "-c", "echo '终端日志 tty-log' && exec sleep 3600"]
+volumes:
+  probe: {}

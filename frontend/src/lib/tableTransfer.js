@@ -30,14 +30,36 @@ export async function loadTransferTable(api, scope) {
   return data;
 }
 
+function columnIndex(columns, name) {
+  const exact = columns.indexOf(name);
+  if (exact !== -1) return exact;
+  const lower = name.toLowerCase();
+  const matches = columns.filter(value => value.toLowerCase() === lower);
+  return matches.length === 1 ? columns.indexOf(matches[0]) : -1;
+}
+
 export function autoMapping(source, target) {
-  return target.map(({ name, type }) => {
-    if (binaryColumn(type)) return -1;
-    const exact = source.indexOf(name);
-    if (exact !== -1) return exact;
-    const matches = source.filter(value => value.toLowerCase() === name.toLowerCase());
-    return matches.length === 1 ? source.indexOf(matches[0]) : -1;
-  });
+  return target.map(({ name, type }) => binaryColumn(type) ? -1 : columnIndex(source, name));
+}
+
+export function mappingSourceMetadata(columns, fields) {
+  const names = fields.map(field => field.name);
+  const entries = [];
+  for (const name of columns) {
+    const field = fields[columnIndex(names, name)];
+    if (field?.description) entries.push([name, field]);
+  }
+  return Object.fromEntries(entries);
+}
+
+export async function loadSourceMetadata(api, scope, columns) {
+  try {
+    const meta = await api.GetTableSchemaInSchema(scope.sessionId, scope.database, scope.schema, scope.table);
+    return mappingSourceMetadata(columns, meta.columns || []);
+  } catch {
+    // 来源列说明仅辅助搜索，缺少元数据权限时仍允许同步。
+    return {};
+  }
 }
 
 export function selectColumns(data, indices) {

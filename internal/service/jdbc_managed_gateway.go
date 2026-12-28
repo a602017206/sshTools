@@ -58,12 +58,22 @@ func (s *ManagedJDBCGateway) ConnectDatabase(ctx context.Context, sessionID stri
 }
 
 func (s *ManagedJDBCGateway) ExecuteQuery(ctx context.Context, sessionID, query string) (*QueryResult, error) {
-	if cfg, ok := s.sessionConfig(sessionID); ok && strings.EqualFold(cfg.DBType, "oracle") {
+	cfg, _ := s.sessionConfig(sessionID)
+	if strings.EqualFold(cfg.DBType, "oracle") {
 		query = sanitizeOracleExecutableSQL(query)
 	}
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) (*QueryResult, error) {
+	result, err := managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) (*QueryResult, error) {
 		return gateway.ExecuteQuery(ctx, sessionID, query)
 	})
+	if err != nil && strings.EqualFold(cfg.DBType, "opengauss") {
+		// 保留服务端诊断，不能自动移除条件或重新执行 DDL。
+		message := strings.ToUpper(err.Error())
+		if strings.Contains(message, "NOT EXISTS") && (strings.Contains(message, "SYNTAX ERROR") || strings.Contains(message, "语法错误")) &&
+			strings.Contains(strings.ToUpper(strings.Join(strings.Fields(query), " ")), "ADD COLUMN IF NOT EXISTS") {
+			return nil, fmt.Errorf("%w。当前 openGauss 可能不支持 ADD COLUMN IF NOT EXISTS，请先确认目标表没有该字段，再使用 ADD COLUMN", err)
+		}
+	}
+	return result, err
 }
 
 func (s *ManagedJDBCGateway) ListTables(ctx context.Context, sessionID, database string) ([]string, error) {
@@ -75,33 +85,24 @@ func (s *ManagedJDBCGateway) ListTablesInSchema(ctx context.Context, sessionID, 
 }
 
 func (s *ManagedJDBCGateway) ListObjects(ctx context.Context, sessionID, database, schema string, types []string) ([]string, error) {
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) ([]string, error) {
-		metadataSessionID := sessionID
-		metadataCatalog, metadataSchema := s.objectScope(sessionID, database, schema)
-		if cfg, ok := s.sessionConfig(sessionID); ok && cfg.DBType == "duckdb" && len(types) == 0 {
+	return metadataCall(s, ctx, sessionID, database, func(gateway *JdbcGatewayService, id string) ([]string, error) {
+		catalog, scopedSchema := s.objectScope(sessionID, database, schema)
+		if cfg, ok := s.sessionConfig(sessionID); ok && (cfg.DBType == "duckdb" || cfg.DBType == "h2") && len(types) == 0 {
 			types = []string{"TABLE", "BASE TABLE"}
 		}
-		if config, needsTemporarySession := s.postgreSQLMetadataSession(sessionID, database); needsTemporarySession {
-			metadataSessionID = fmt.Sprintf("%s-metadata-%d", sessionID, time.Now().UnixNano())
-			if err := gateway.ConnectDatabase(ctx, metadataSessionID, config); err != nil {
-				return nil, err
-			}
-			defer func() { _ = gateway.CloseDatabase(ctx, metadataSessionID) }()
-			metadataCatalog = ""
-		}
-		return gateway.ListObjects(ctx, metadataSessionID, metadataCatalog, metadataSchema, types)
+		return gateway.ListObjects(ctx, id, catalog, scopedSchema, types)
 	})
 }
 
 func (s *ManagedJDBCGateway) ListSchemas(ctx context.Context, sessionID, database string) ([]string, error) {
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) ([]string, error) {
-		return gateway.ListSchemas(ctx, sessionID, s.jdbcCatalog(sessionID, database))
+	return metadataCall(s, ctx, sessionID, database, func(gateway *JdbcGatewayService, id string) ([]string, error) {
+		return gateway.ListSchemas(ctx, id, s.jdbcCatalog(sessionID, database))
 	})
 }
 
 func (s *ManagedJDBCGateway) ListRoutines(ctx context.Context, sessionID, database, schema string, functions bool) ([]string, error) {
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) ([]string, error) {
-		return gateway.ListRoutines(ctx, sessionID, s.jdbcCatalog(sessionID, database), schema, functions)
+	return metadataCall(s, ctx, sessionID, database, func(gateway *JdbcGatewayService, id string) ([]string, error) {
+		return gateway.ListRoutines(ctx, id, s.jdbcCatalog(sessionID, database), schema, functions)
 	})
 }
 
@@ -113,13 +114,15 @@ func (s *ManagedJDBCGateway) ListDatabases(ctx context.Context, sessionID string
 
 	var query string
 	switch cfg.DBType {
-	case "mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks", "clickhouse":
+	case "mysql", "mariadb", "percona", "tidb", "oceanbase", "doris", "starrocks", "clickhouse":
 		query = "SHOW DATABASES"
+	case "h2":
+		query = "SELECT CURRENT_CATALOG"
 	case "sqlite":
 		return []string{"main"}, nil
 	case "duckdb", "cockroachdb", "yugabytedb":
 		query = "SELECT current_database()"
-	case "postgresql", "kingbase":
+	case "postgresql", "kingbase", "opengauss", "timescaledb", "greenplum":
 		query = "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname"
 	default:
 		return nil, fmt.Errorf("数据库类型 %s 暂不支持列出数据库", cfg.DBType)
@@ -149,9 +152,31 @@ func (s *ManagedJDBCGateway) GetTableSchemaInSchema(ctx context.Context, session
 
 // GetTableSchemaInDatabaseAndSchema delegates catalog and schema scoped metadata loading to the active JDBC agent.
 func (s *ManagedJDBCGateway) GetTableSchemaInDatabaseAndSchema(ctx context.Context, sessionID, database, schema, table string) (*config.TableSchema, error) {
-	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) (*config.TableSchema, error) {
+	return metadataCall(s, ctx, sessionID, database, func(gateway *JdbcGatewayService, id string) (*config.TableSchema, error) {
 		catalog, scopedSchema := s.objectScope(sessionID, database, schema)
-		return gateway.GetTableSchemaInDatabaseAndSchema(ctx, sessionID, catalog, scopedSchema, table)
+		return gateway.GetTableSchemaInDatabaseAndSchema(ctx, id, catalog, scopedSchema, table)
+	})
+}
+
+// PostgreSQL 系列只能从连接当前库读取元数据。即使请求已取消，也要释放短连接。
+func metadataCall[T any](s *ManagedJDBCGateway, ctx context.Context, sessionID, database string, read func(*JdbcGatewayService, string) (T, error)) (T, error) {
+	return managedGatewayCall(s, ctx, sessionID, func(gateway *JdbcGatewayService) (T, error) {
+		cfg, temporary := s.postgreSQLMetadataSession(sessionID, database)
+		if !temporary {
+			return read(gateway, sessionID)
+		}
+		id := fmt.Sprintf("%s-metadata-%d", sessionID, time.Now().UnixNano())
+		cfg.QuerySchema, cfg.QueryDatabase = "", ""
+		if err := gateway.ConnectDatabase(ctx, id, cfg); err != nil {
+			var zero T
+			return zero, err
+		}
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = gateway.CloseDatabase(closeCtx, id)
+		}()
+		return read(gateway, id)
 	})
 }
 
@@ -182,6 +207,11 @@ func (s *ManagedJDBCGateway) objectScope(sessionID, database, schema string) (st
 	switch cfg.DBType {
 	case "clickhouse":
 		return "", database
+	case "h2":
+		if schema == "" {
+			schema = "PUBLIC"
+		}
+		return "", schema
 	case "duckdb":
 		if schema == "" {
 			schema = "main"
@@ -204,10 +234,10 @@ func (s *ManagedJDBCGateway) jdbcCatalog(sessionID, database string) string {
 		return database
 	}
 	switch strings.ToLower(cfg.DBType) {
-	case "oracle", "dm":
+	case "oracle", "dm", "h2":
 		// Oracle/达梦的服务名不是 JDBC catalog；传入会导致元数据扫描异常缓慢。
 		return ""
-	case "postgresql", "kingbase", "opengauss", "cockroachdb", "yugabytedb":
+	case "postgresql", "kingbase", "opengauss", "timescaledb", "greenplum", "cockroachdb", "yugabytedb":
 		// PostgreSQL 兼容数据库在一个连接内按 schema 暴露对象。数据库名并非
 		// 可用于 getTables 的 catalog，传入后会把结果错误过滤为空。
 		return ""
@@ -224,8 +254,7 @@ func (s *ManagedJDBCGateway) postgreSQLMetadataSession(sessionID, database strin
 	if !ok {
 		return config.DatabaseConfig{}, false
 	}
-	switch strings.ToLower(cfg.DBType) {
-	case "postgresql", "kingbase", "opengauss":
+	if usesPostgresDatabaseSession(cfg.DBType) {
 		requestedDatabase := strings.TrimSpace(database)
 		if requestedDatabase != "" && requestedDatabase != cfg.Database {
 			cfg.Database = requestedDatabase
@@ -251,6 +280,17 @@ func managedGatewayCall[T any](s *ManagedJDBCGateway, ctx context.Context, sessi
 		return result, err
 	}
 
+	afterReconnect := func(reconnected *JdbcGatewayService) (T, error) {
+		// 新连接能恢复库名，但无法恢复 MySQL 用户变量和事务。
+		if cfg.QueryDatabase != "" {
+			return zero, &JDBCError{
+				Code:    JDBCErrorConnectionLost,
+				Message: "MySQL 已重连，会话变量和事务状态已丢失。当前语句未自动重试，请核对执行结果后重新初始化会话。",
+				Err:     err,
+			}
+		}
+		return call(reconnected)
+	}
 	if isJDBCAgentUnavailable(err) {
 		recoveredGateway, restartErr := s.gateway(ctx, true)
 		if restartErr != nil {
@@ -259,7 +299,7 @@ func managedGatewayCall[T any](s *ManagedJDBCGateway, ctx context.Context, sessi
 		if reopenErr := recoveredGateway.ConnectDatabase(ctx, sessionID, cfg); reopenErr != nil {
 			return zero, fmt.Errorf("恢复 JDBC session 失败: %w", reopenErr)
 		}
-		return call(recoveredGateway)
+		return afterReconnect(recoveredGateway)
 	}
 
 	if isJDBCSessionStale(err) {
@@ -271,7 +311,7 @@ func managedGatewayCall[T any](s *ManagedJDBCGateway, ctx context.Context, sessi
 				Err:     reopenErr,
 			}
 		}
-		return call(gateway)
+		return afterReconnect(gateway)
 	}
 
 	return result, err

@@ -41,6 +41,12 @@ type AppSettings struct {
 	ThemeMode              string `json:"theme_mode"`
 	UseSystemTheme         bool   `json:"use_system_theme"`
 	AccentColor            string `json:"accent_color"`
+	WorkspaceStyle         string `json:"workspace_style"`
+	AmbientEffects         bool   `json:"ambient_effects"`
+	TerminalTransparency   int    `json:"terminal_transparency"`
+	TerminalBlur           int    `json:"terminal_blur"`
+	PanelTransparency      int    `json:"panel_transparency"`
+	PanelBlur              int    `json:"panel_blur"`
 	FontFamily             string `json:"font_family"`
 	FontSize               int    `json:"font_size"`
 	TerminalTheme          string `json:"terminal_theme"`
@@ -82,6 +88,9 @@ type AppSettings struct {
 	SessionLogRetentionDays int  `json:"session_log_retention_days"`
 	SessionLogRedactEnabled bool `json:"session_log_redact_enabled"`
 
+	// 内置命令库只在点击时展开，旧配置默认显示入口，与历史命令补全分开。
+	HideOpsCommands bool `json:"hide_ops_commands"`
+
 	// Command suggest settings
 	CommandSuggestEnabled   bool `json:"command_suggest_enabled"`
 	CommandSuggestLimit     int  `json:"command_suggest_limit"`
@@ -109,6 +118,11 @@ func DefaultSettings() AppSettings {
 		ThemeMode:              "dark",
 		UseSystemTheme:         false,
 		AccentColor:            "teal",
+		WorkspaceStyle:         "classic",
+		TerminalTransparency:   24,
+		TerminalBlur:           8,
+		PanelTransparency:      16,
+		PanelBlur:              10,
 		FontFamily:             "\"SF Pro Text\", \"Inter\", \"Avenir Next\", \"Segoe UI\", \"PingFang SC\", \"Hiragino Sans GB\", \"Microsoft YaHei\", sans-serif",
 		FontSize:               14,
 		TerminalTheme:          "dark",
@@ -309,6 +323,18 @@ func (cm *ConfigManager) UpdateJDBCRuntimeSettings(mode, javaPath string) error 
 	return nil
 }
 
+// Wails 将前端数字解码成 float64，内部调用也可直接传 int。零值表示关闭。
+func glassSetting(value any, previous, limit int) int {
+	switch n := value.(type) {
+	case int:
+		return min(limit, max(0, n))
+	case float64:
+		return int(min(float64(limit), max(0, n)))
+	default:
+		return previous
+	}
+}
+
 // UpdateSettings updates application settings (partial update)
 func (cm *ConfigManager) UpdateSettings(updates map[string]interface{}) error {
 	if theme, ok := updates["theme"].(string); ok {
@@ -323,6 +349,22 @@ func (cm *ConfigManager) UpdateSettings(updates map[string]interface{}) error {
 	if accentColor, ok := updates["accent_color"].(string); ok {
 		cm.config.Settings.AccentColor = accentColor
 	}
+	if style, ok := updates["workspace_style"].(string); ok {
+		switch style {
+		case "classic", "aurora", "alpine", "blueprint", "sunset":
+			cm.config.Settings.WorkspaceStyle = style
+		default:
+			cm.config.Settings.WorkspaceStyle = "classic"
+		}
+	}
+	if effects, ok := updates["ambient_effects"].(bool); ok {
+		cm.config.Settings.AmbientEffects = effects
+	}
+	s := &cm.config.Settings
+	s.TerminalTransparency = glassSetting(updates["terminal_transparency"], s.TerminalTransparency, 100)
+	s.TerminalBlur = glassSetting(updates["terminal_blur"], s.TerminalBlur, 32)
+	s.PanelTransparency = glassSetting(updates["panel_transparency"], s.PanelTransparency, 100)
+	s.PanelBlur = glassSetting(updates["panel_blur"], s.PanelBlur, 32)
 	if sidebarWidth, ok := updates["sidebar_width"].(float64); ok {
 		cm.config.Settings.SidebarWidth = int(sidebarWidth)
 	}
@@ -449,6 +491,9 @@ func (cm *ConfigManager) UpdateSettings(updates map[string]interface{}) error {
 	}
 	if sessionLogRedactEnabled, ok := updates["session_log_redact_enabled"].(bool); ok {
 		cm.config.Settings.SessionLogRedactEnabled = sessionLogRedactEnabled
+	}
+	if hide, ok := updates["hide_ops_commands"].(bool); ok {
+		cm.config.Settings.HideOpsCommands = hide
 	}
 	if commandSuggestEnabled, ok := updates["command_suggest_enabled"].(bool); ok {
 		cm.config.Settings.CommandSuggestEnabled = commandSuggestEnabled

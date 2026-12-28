@@ -1,0 +1,96 @@
+package main
+
+import (
+	"context"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+)
+
+// 只允许转发本轮跳板机的回环端口。故障注入不改变任何系统网络设置。
+type testLink struct {
+	mu      sync.Mutex
+	mode    string
+	clients map[net.Conn]bool
+}
+
+func setupLink(ctx context.Context, cfg map[string]string) {
+	cfg["MULTI"] = os.Getenv("QA_MULTI")
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	_, cfg["LINK"], _ = net.SplitHostPort(ln.Addr().String())
+	link := &testLink{clients: make(map[net.Conn]bool)}
+	runtime.EventsOn(ctx, "qa-link", func(args ...any) {
+		mode := args[0].(string)
+		link.mu.Lock()
+		link.mode = mode
+		if mode == "down" {
+			for conn := range link.clients {
+				conn.Close()
+			}
+		}
+		link.mu.Unlock()
+		runtime.EventsEmit(ctx, "qa-link-ready", mode)
+	})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go link.route(conn)
+		}
+	}()
+}
+
+func (l *testLink) route(conn net.Conn) {
+	defer conn.Close()
+	l.mu.Lock()
+	if l.mode == "down" {
+		l.mu.Unlock()
+		return
+	}
+	port := os.Getenv("QA_SSH_PORT")
+	if l.mode == "rotated" {
+		port = os.Getenv("QA_ALT_PORT")
+	}
+	l.clients[conn] = true
+	l.mu.Unlock()
+	defer func() { l.mu.Lock(); delete(l.clients, conn); l.mu.Unlock() }()
+	upstream, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", port), time.Second*3)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	go func() { l.copy(conn, upstream); conn.Close() }()
+	l.copy(upstream, conn)
+}
+
+func (l *testLink) copy(dst io.Writer, src io.Reader) {
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := src.Read(buf)
+		if err != nil {
+			return
+		}
+		l.mu.Lock()
+		mode := l.mode
+		l.mu.Unlock()
+		switch mode {
+		case "slow":
+			time.Sleep(time.Duration(55+time.Now().UnixNano()%46) * time.Millisecond)
+		case "stall":
+			time.Sleep(1700 * time.Millisecond)
+		case "silent":
+			continue
+		}
+		if _, err = dst.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}

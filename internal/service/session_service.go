@@ -16,6 +16,7 @@ type CloseCallback func(err error)
 // SessionService handles SSH session operations
 type SessionService struct {
 	sessionManager *ssh.SessionManager
+	HostKeys       *ssh.HostKeys
 }
 
 // NewSessionService creates a new session service
@@ -31,18 +32,13 @@ func NewSessionService(sm *ssh.SessionManager) *SessionService {
 // passphrase: passphrase for encrypted keys (optional)
 // outputCallback: callback function for SSH output data
 func (s *SessionService) ConnectSSH(sessionID, host string, port int, user, authType, authValue, passphrase string, cols, rows int, outputCallback OutputCallback, closeCallback CloseCallback) error {
-	sshConfig := &ssh.Config{
-		Host: host,
-		Port: port,
-		User: user,
-	}
+	cfg := SSHLogin(host, port, user, authType, authValue, passphrase)
+	cfg.HostKeys = s.HostKeys
+	return s.StartSSH(sessionID, cfg, cols, rows, outputCallback, closeCallback)
+}
 
-	if authType == "key" {
-		sshConfig.KeyPath = authValue
-		sshConfig.Passphrase = passphrase
-	} else {
-		sshConfig.Password = authValue
-	}
+// StartSSH opens a shell with a fully resolved SSH route.
+func (s *SessionService) StartSSH(sessionID string, sshConfig *ssh.Config, cols, rows int, outputCallback OutputCallback, closeCallback CloseCallback) error {
 
 	// Create session
 	_, err := s.sessionManager.CreateSession(sessionID, sshConfig)
@@ -58,6 +54,19 @@ func (s *SessionService) ConnectSSH(sessionID, host string, port int, user, auth
 	}
 
 	return nil
+}
+
+// StartCWDTracking 只为桌面端已打开的 SSH 会话初始化目录跟踪。
+func (s *SessionService) StartCWDTracking(sessionID string) {
+	managed, err := s.sessionManager.GetSession(sessionID)
+	if err != nil || managed.Type != ssh.SessionTypeSSH {
+		return
+	}
+	go func() {
+		if err := managed.SetupCWDTracking(); err != nil {
+			fmt.Printf("Failed to setup CWD tracking for session %s: %v\n", sessionID, err)
+		}
+	}()
 }
 
 // SendData sends data to an SSH session

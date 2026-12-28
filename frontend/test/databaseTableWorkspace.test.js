@@ -49,3 +49,12 @@ test('表页与独立查询共用选区执行、当前语句按钮和编辑器�
   assert.match(editor, /event.key === 'Enter'.*event.shiftKey \? runCurrent : run/);
   assert.match(editor, /cursor: head/);
 });
+
+test('批量更新的字段选择使用当前表的列名和字段说明搜索', async () => {
+  const source = await readFile(new URL('../src/components/DatabaseTablePanel.svelte', import.meta.url), 'utf8');
+  const dialog = source.split('{#if bulkUpdateOpen}')[1].split('</form>')[0];
+  assert.match(dialog, /<TableFieldSelect\s[^>]*value=\{bulkUpdateColumn\}/);
+  assert.match(dialog, /columns=\{availableColumns\}/);
+  assert.match(dialog, /metadata=\{columnMetadata\}/);
+  assert.doesNotMatch(dialog, /<select\b/);
+});

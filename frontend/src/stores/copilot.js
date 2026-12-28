@@ -3,7 +3,6 @@ import { appendTerminalTail } from '../lib/copilotContext.js';
 
 const initialState = {
   open: false,
-  width: 360,
   messagesBySession: {},
   terminalTailsBySession: {},
   workspaceFocusBySession: {},
@@ -21,10 +20,6 @@ function createCopilotStore() {
     },
     setOpen(open) {
       update((state) => ({ ...state, open: Boolean(open) }));
-    },
-    setWidth(width) {
-      const next = Math.max(280, Math.min(520, Number(width) || 360));
-      update((state) => ({ ...state, width: next }));
     },
     touchSettings() {
       update((state) => ({ ...state, settingsEpoch: (state.settingsEpoch || 0) + 1 }));

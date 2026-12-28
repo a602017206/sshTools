@@ -1,18 +1,20 @@
 import { isFileDatabase } from './jdbcProducts.js';
 
 const nativeTypes = {
-  redis: { port: '6379', resourceLabel: '键', requiresUsername: false },
-  mongodb: { port: '27017', resourceLabel: '集合' },
-  elasticsearch: { port: '9200', resourceLabel: '索引' },
-  memcached: { port: '11211', resourceLabel: '统计项' },
+  redis: { port: '6379', resourceLabel: '键', requiresUsername: false, supportsAuthNone: true },
+  keydb: { port: '6379', resourceLabel: '键', requiresUsername: false, supportsAuthNone: true },
+  valkey: { port: '6379', resourceLabel: '键', requiresUsername: false, supportsAuthNone: true },
+  opensearch: { port: '9200', resourceLabel: '索引', supportsAuthNone: true },
+  mongodb: { port: '27017', resourceLabel: '集合', supportsAuthNone: true },
+  elasticsearch: { port: '9200', resourceLabel: '索引', supportsAuthNone: true },
+  memcached: { port: '11211', resourceLabel: '键', requiresUsername: false, requiresPassword: false, supportsAuthNone: true },
   cassandra: { port: '9042', resourceLabel: '表' },
   couchbase: { port: '8091', resourceLabel: '集合' },
   influxdb: { port: '8086', resourceLabel: '资源' },
   neo4j: { port: '7687', resourceLabel: '资源' },
-  // Kafka / RocketMQ / RabbitMQ 常见无认证或密码可选；表单支持认证=无
-  kafka: { port: '9092', resourceLabel: '主题', requiresUsername: false, requiresPassword: false, supportsAuthNone: true },
+  kafka: { port: '9092', resourceLabel: '主题', supportsAuthNone: true },
   rocketmq: { port: '9876', resourceLabel: '主题', requiresUsername: false, requiresPassword: false, supportsAuthNone: true },
-  rabbitmq: { port: '5672', resourceLabel: '队列', requiresUsername: false, requiresPassword: false, supportsAuthNone: true }
+  rabbitmq: { port: '5672', resourceLabel: '队列', requiresUsername: false, supportsAuthNone: true }
 };
 
 function normalizeDatabaseType(databaseType) {
@@ -21,13 +23,11 @@ function normalizeDatabaseType(databaseType) {
 
 export function isNativeDatabaseType(databaseType) {
   const type = normalizeDatabaseType(databaseType);
-  if (type === 'opensearch') return true;
   return Object.prototype.hasOwnProperty.call(nativeTypes, type);
 }
 
 export function databaseTypeConfig(databaseType) {
   const type = normalizeDatabaseType(databaseType);
-  if (type === 'opensearch') return nativeTypes.elasticsearch;
   return nativeTypes[type] || null;
 }
 
@@ -35,7 +35,7 @@ export function databaseTypeRequiresUsername(databaseType) {
   return !isFileDatabase(databaseType) && databaseTypeConfig(databaseType)?.requiresUsername !== false;
 }
 
-/** 密码是否为连接必填；Kafka 等无认证场景为 false。 */
+/** 仅判断密码模式。无认证由连接的 auth_type 单独决定。 */
 export function databaseTypeRequiresPassword(databaseType) {
   return !isFileDatabase(databaseType) && databaseTypeConfig(databaseType)?.requiresPassword !== false;
 }

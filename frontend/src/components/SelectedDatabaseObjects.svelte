@@ -1,11 +1,13 @@
 <script>
-  import { createEventDispatcher, onDestroy } from 'svelte';
+  import { createEventDispatcher } from 'svelte';
+  import { resizePane } from '../lib/paneResize.js';
   import TableTransferActions from './TableTransferActions.svelte';
   import DatabaseTypeIcon from './icons/DatabaseTypeIcon.svelte';
   import { databaseTypeLabel } from '../lib/databaseTypeIcon.js';
-  import { isFileDatabase, isAnalyticalDatabase, initialDatabaseName, initialSchemaName, sqlDialect } from '../lib/jdbcProducts.js';
+  import { isFileDatabase, isAnalyticalDatabase, initialDatabaseName, sqlDialect } from '../lib/jdbcProducts.js';
+  import { objectSchema, withObjectSession } from '../lib/databaseObjectSession.js';
   import { buildQualifiedTableName, buildTableBrowseSQL } from '../lib/tableQueryBuilder.js';
-  import { databaseNavigationStore } from '../stores.js';
+  import { databaseNavigationStore, paneSize } from '../stores.js';
   import { databaseSidebarCategories, defaultDatabaseObjectCategory } from '../lib/databaseObjectTree.js';
   import { tableOpenEvents } from '../lib/databaseObjectActions.js';
   import { buildCopyTableStatements, buildDropTableSQL } from '../lib/tableObjectMutations.js';
@@ -36,9 +38,8 @@
   let selectedTableDDLRequest = '';
   let detailsVisible = true;
   let detailsMode = 'info';
-  let detailsWidth = 300;
-  let detailsResizeStartX = 0;
-  let detailsResizeStartWidth = 0;
+  const detailsSize = paneSize('objectDetails', 300, 220, 560);
+  $: detailsWidth = $detailsSize;
   let contextMenu = null;
   let pendingDropTable = '';
   let pendingCopy = null;
@@ -49,7 +50,7 @@
   $: navigation = $databaseNavigationStore[sessionId];
   $: selected = {
     databaseName: navigation?.databaseName || initialDatabaseName(databaseType, dbConfig?.metadata?.database),
-    schemaName: navigation?.schemaName || initialSchemaName(databaseType)
+    schemaName: objectSchema(databaseType, navigation?.schemaName)
   };
   $: databaseType = dbConfig?.metadata?.db_type || dbConfig?.dbType || '';
   $: categories = databaseSidebarCategories(databaseType);
@@ -240,23 +241,9 @@
     }
   }
 
-  function startDetailsResize(event) {
-    event.preventDefault();
-    detailsResizeStartX = event.clientX;
-    detailsResizeStartWidth = detailsWidth;
-    window.addEventListener('pointermove', resizeDetails);
-    window.addEventListener('pointerup', stopDetailsResize, { once: true });
+  function startDetailsResize(handle) {
+    return handle.nextElementSibling.getBoundingClientRect().width;
   }
-
-  function resizeDetails(event) {
-    detailsWidth = Math.min(560, Math.max(220, detailsResizeStartWidth - (event.clientX - detailsResizeStartX)));
-  }
-
-  function stopDetailsResize() {
-    window.removeEventListener('pointermove', resizeDetails);
-  }
-
-  onDestroy(stopDetailsResize);
 
   function openTableContextMenu(event, tableName) {
     selectedTable = tableName;
@@ -278,6 +265,13 @@
     pendingDropTable = tableName;
   }
 
+  function executeTableStatements(statements) {
+    const api = window.wailsBindings;
+    return withObjectSession(api, dbConfig, sessionId, selected.databaseName, selected.schemaName, async id => {
+      for (const sql of statements) await api.ExecuteDatabaseQuery(id, sql);
+    });
+  }
+
   async function dropTable() {
     const tableName = pendingDropTable;
     pendingDropTable = '';
@@ -286,7 +280,7 @@
     if (!sql || !window.wailsBindings?.ExecuteDatabaseQuery) return;
     actionMessage = '';
     try {
-      await window.wailsBindings.ExecuteDatabaseQuery(sessionId, sql);
+      await executeTableStatements([sql]);
       if (selectedTable === tableName) selectedTable = '';
       actionMessage = `已删除表 ${tableName}`;
       await loadCategory('tables', true);
@@ -317,7 +311,7 @@
     if (!statements.length || !window.wailsBindings?.ExecuteDatabaseQuery) return;
     actionMessage = '';
     try {
-      for (const statement of statements) await window.wailsBindings.ExecuteDatabaseQuery(sessionId, statement);
+      await executeTableStatements(statements);
       selectedTable = targetTable;
       actionMessage = `已复制表 ${copy.tableName} 到 ${targetTable}`;
       await loadCategory('tables', true);
@@ -427,7 +421,10 @@
     </main>
 
     {#if detailsVisible}
-      <div class="object-browser__details-resizer" role="separator" aria-orientation="vertical" aria-label="调整查看栏宽度" on:pointerdown={startDetailsResize}></div>
+      <div class="object-browser__details-resizer ops-split-handle ops-split-handle-col" role="separator" tabindex="0"
+        aria-orientation="vertical" aria-label="调整查看栏宽度" aria-valuenow={detailsWidth} aria-valuemin="220" aria-valuemax="560"
+        title="拖动调整查看栏宽度，双击还原"
+        use:resizePane={{value:detailsWidth,measure:startDetailsResize,reverse:true,min:220,max:560,reset:300,set:detailsSize.set}}></div>
       <aside class="object-browser__details" style={`width: ${detailsWidth}px;`}>
         <div class="object-browser__details-tabs" aria-label="查看内容">
           <button type="button" class:object-browser__details-tab--active={detailsMode === 'info'} class="object-browser__details-tab" title="对象信息" aria-label="对象信息" aria-pressed={detailsMode === 'info'} on:click={() => selectDetailsMode('info')}>信息</button>
@@ -584,8 +581,6 @@
   .object-browser__context-menu button:disabled { color: var(--text-secondary); cursor: not-allowed; }
   .object-browser__context-danger { color: #b42318 !important; }
   .object-browser__context-divider { height: 1px; margin: 5px 4px; background: var(--border-primary); }
-  .object-browser__details-resizer { width: 6px; flex: 0 0 6px; cursor: col-resize; border-left: 1px solid var(--border-primary); background: transparent; touch-action: none; }
-  .object-browser__details-resizer:hover { background: color-mix(in srgb, var(--accent-hover) 28%, transparent); }
   .object-browser__details { box-sizing: border-box; flex: 0 0 auto; padding: 0 22px 28px; background: var(--bg-secondary); overflow: auto; }
   .object-browser__details-tabs { position: sticky; top: 0; z-index: 2; height: 48px; margin: 0 -22px 24px; padding: 0 15px; display: flex; align-items: center; justify-content: flex-end; gap: 5px; border-bottom: 1px solid var(--border-primary); background: var(--bg-secondary); }
   .object-browser__details-tab { min-width: 44px; height: 29px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 650; cursor: pointer; }

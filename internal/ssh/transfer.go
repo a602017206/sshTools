@@ -14,7 +14,7 @@ type TransferContext struct {
 	Type       string // "upload" or "download"
 	Files      []string
 	ctx        context.Context
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
 	progress   TransferProgress
 	mu         sync.Mutex
 	startTime  time.Time
@@ -43,7 +43,7 @@ func (tm *TransferManager) StartTransfer(sessionID, transferType string, files [
 	transferID := fmt.Sprintf("transfer_%d_%d", time.Now().UnixNano(), len(tm.transfers))
 
 	// Create context with cancellation
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 
 	transfer := &TransferContext{
 		ID:         transferID,
@@ -110,6 +110,15 @@ func (tm *TransferManager) GetProgress(transferID string) (TransferProgress, err
 	return transfer.progress, nil
 }
 
+func (tm *TransferManager) PauseTransfer(id string) error {
+	t, ok := tm.GetTransfer(id)
+	if !ok {
+		return fmt.Errorf("传输已结束")
+	}
+	t.cancel(ErrPaused)
+	return nil
+}
+
 // CancelTransfer cancels an ongoing transfer
 func (tm *TransferManager) CancelTransfer(transferID string) error {
 	tm.mu.RLock()
@@ -121,7 +130,7 @@ func (tm *TransferManager) CancelTransfer(transferID string) error {
 	}
 
 	// Cancel the context
-	transfer.cancel()
+	transfer.cancel(nil)
 
 	// Update status
 	transfer.mu.Lock()
@@ -139,7 +148,7 @@ func (tm *TransferManager) CleanupTransfer(transferID string) {
 
 	if transfer, exists := tm.transfers[transferID]; exists {
 		// Cancel context if still active
-		transfer.cancel()
+		transfer.cancel(nil)
 		delete(tm.transfers, transferID)
 	}
 }
@@ -177,7 +186,7 @@ func (tm *TransferManager) CleanupSessionTransfers(sessionID string) {
 
 	for id, transfer := range tm.transfers {
 		if transfer.SessionID == sessionID {
-			transfer.cancel()
+			transfer.cancel(nil)
 			delete(tm.transfers, id)
 		}
 	}

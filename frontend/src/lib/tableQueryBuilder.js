@@ -2,7 +2,7 @@ import { initialSchemaName, sqlDialect as normalizeDatabaseType } from './jdbcPr
 
 const nullOperations = new Set(['is_null', 'is_not_null']);
 const listOperations = new Set(['in', 'not_in']);
-const schemaScopedTypes = new Set(['postgresql', 'kingbase', 'opengauss', 'oracle', 'sqlserver', 'dm']);
+const schemaScopedTypes = new Set(['postgresql', 'kingbase', 'opengauss', 'oracle', 'sqlserver', 'dm', 'h2']);
 
 export const tableFilterOperations = [
   { value: 'contains', label: '包含' },
@@ -18,6 +18,15 @@ export const tableFilterOperations = [
   { value: 'in', label: '在列表中' },
   { value: 'not_in', label: '不在列表中' }
 ];
+
+export function matchesTableField(name, description, search) {
+  const term = search.trim().toLowerCase();
+  return !term || name.toLowerCase().includes(term) || String(description ?? '').toLowerCase().includes(term);
+}
+
+export function searchTableFields(columns, search, metadata = {}) {
+  return columns.filter(name => matchesTableField(name, metadata[name]?.description, search));
+}
 
 export function operationNeedsValue(operation) {
   return !nullOperations.has(operation);
@@ -66,11 +75,14 @@ function buildPredicate(rule, databaseType) {
   if (operationNeedsValue(rule.operation) && !String(rule.value ?? '').trim()) return '';
 
   const field = quoteIdentifier(rule.field, databaseType);
+  // PostgreSQL 和金仓不会为 LIKE 隐式转换整数等非文本字段。
+  const patternField = ['postgresql', 'kingbase'].includes(normalizeDatabaseType(databaseType))
+    ? `CAST(${field} AS TEXT)` : field;
   const value = String(rule.value ?? '');
   const quoteLiteral = text => quoteTextLiteral(text, databaseType);
   const operatorMap = {
-    contains: `${field} LIKE ${quoteLiteral(`%${value}%`)}`,
-    not_contains: `${field} NOT LIKE ${quoteLiteral(`%${value}%`)}`,
+    contains: `${patternField} LIKE ${quoteLiteral(`%${value}%`)}`,
+    not_contains: `${patternField} NOT LIKE ${quoteLiteral(`%${value}%`)}`,
     equals: `${field} = ${quoteLiteral(value)}`,
     not_equals: `${field} <> ${quoteLiteral(value)}`,
     greater_than: `${field} > ${quoteLiteral(value)}`,

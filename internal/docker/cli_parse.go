@@ -19,8 +19,7 @@ type dockerPSLine struct {
 }
 
 // ParseDockerPSJSONLines parses newline-delimited JSON from docker ps --format.
-// IDs are shortened to 12 chars and names lose the leading "/" so the result
-// matches what Client.ListContainers returns for the Engine API.
+// Keep both the request ID and the display prefix, as in Client.ListContainers.
 func ParseDockerPSJSONLines(stdout string) ([]ContainerSummary, error) {
 	lines := strings.Split(stdout, "\n")
 	out := make([]ContainerSummary, 0, len(lines))
@@ -45,6 +44,7 @@ func ParseDockerPSJSONLines(stdout string) ([]ContainerSummary, error) {
 		}
 		out = append(out, ContainerSummary{
 			ID:      shortContainerID(id),
+			FullID:  id,
 			Name:    firstContainerName(decodeStringOrList(raw.Names)),
 			Image:   raw.Image,
 			Status:  raw.Status,

@@ -12,6 +12,8 @@ type DatabaseConfig struct {
 	Password        string
 	DBType          string
 	Database        string
+	QueryDatabase   string // 按库打开的独立会话，重连时校验目标库。
+	QuerySchema     string // 仅用于独立 SQL 编辑器连接，重连时重新设置。
 	Timeout         time.Duration
 	DriverProfileID string
 	Properties      map[string]string
@@ -38,9 +40,9 @@ type ColumnSchema struct {
 func JDBCDriverID(dbType string) string {
 	dbType = strings.ToLower(strings.TrimSpace(dbType))
 	switch dbType {
-	case "tidb", "oceanbase", "doris", "starrocks":
+	case "percona", "tidb", "oceanbase", "doris", "starrocks":
 		return "mysql"
-	case "cockroachdb", "yugabytedb":
+	case "cockroachdb", "yugabytedb", "timescaledb", "greenplum":
 		return "postgresql"
 	default:
 		return dbType
@@ -55,15 +57,17 @@ func GetDefaultPort(dbType string) int {
 		return 2881
 	case "doris", "starrocks":
 		return 9030
+	case "h2":
+		return 9092
 	case "clickhouse":
 		return 8123
 	case "cockroachdb":
 		return 26257
 	case "yugabytedb":
 		return 5433
-	case "mysql", "mariadb":
+	case "mysql", "mariadb", "percona":
 		return 3306
-	case "postgresql":
+	case "postgresql", "timescaledb", "greenplum":
 		return 5432
 	case "sqlite", "duckdb":
 		return 0

@@ -17,7 +17,7 @@ export function getTerminalTail(tails, sessionId) {
 
 export function nativeCopilotObjectKind(databaseType) {
   const type = String(databaseType || '').toLowerCase();
-  if (type === 'redis') return 'key';
+  if (['redis', 'keydb', 'valkey', 'memcached'].includes(type)) return 'key';
   if (type === 'elasticsearch' || type === 'opensearch') return 'index';
   if (type === 'kafka' || type === 'rocketmq') return 'topic';
   if (type === 'rabbitmq') return 'queue';

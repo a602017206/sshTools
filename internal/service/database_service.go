@@ -11,6 +11,7 @@ import (
 
 	"AHaSSHTools/internal/config"
 	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -135,7 +136,7 @@ func connectionDatabaseName(dbType, database string) string {
 		return name
 	}
 	switch dbType {
-	case "postgresql":
+	case "postgresql", "timescaledb", "greenplum":
 		return "postgres"
 	case "cockroachdb":
 		return "defaultdb"
@@ -269,6 +270,64 @@ func explainJDBCTestConnectionError(err error, cfg config.DatabaseConfig) error 
 		),
 		Err: err,
 	}
+}
+
+// OpenQuerySession 为 SQL 编辑器创建独立会话，避免改变共享连接的默认库或搜索路径。
+func (ds *DatabaseService) OpenQuerySession(parentID, database, schema string) (string, error) {
+	parent, err := ds.GetSession(parentID)
+	if err != nil {
+		return "", err
+	}
+	cfg := parent.Config
+	if ds.gateway == nil {
+		return "", fmt.Errorf("需要已连接的 JDBC 数据库")
+	}
+	switch cfg.DBType {
+	case "mysql", "mariadb", "percona", "tidb", "oceanbase":
+		if strings.TrimSpace(database) == "" || schema != "" {
+			return "", fmt.Errorf("MySQL 查询需要指定数据库，无需单独指定 Schema")
+		}
+		cfg.QueryDatabase = database
+	case "postgresql", "opengauss", "kingbase", "timescaledb", "greenplum", "h2":
+		cfg.QueryDatabase = ""
+		if cfg.DBType != "h2" && schema == "" && strings.TrimSpace(database) != "" {
+			// 库节点未指定模式，保留目标库本身的搜索路径。
+			cfg.Database, cfg.QueryDatabase, cfg.QuerySchema = database, database, ""
+			break
+		}
+		if strings.TrimSpace(schema) == "" {
+			return "", fmt.Errorf("需要指定目标 Schema")
+		}
+		if database != "" && cfg.DBType != "h2" {
+			cfg.Database = database
+		}
+		cfg.QuerySchema = schema
+	default:
+		return "", fmt.Errorf("数据库类型 %s 不支持独立查询会话", cfg.DBType)
+	}
+	id := "query-" + uuid.NewString()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := ds.gateway.ConnectDatabase(ctx, id, cfg); err != nil {
+		return "", err
+	}
+	ds.mu.Lock()
+	if ds.sessionStore[parentID] != parent {
+		ds.mu.Unlock()
+		_ = ds.CloseDatabase(id)
+		return "", fmt.Errorf("数据库连接已变化，请重新打开查询")
+	}
+	ds.sessionStore[id] = &DatabaseSession{ID: id, Config: cfg, Connected: true}
+	ds.mu.Unlock()
+	return id, nil
+}
+
+func usesPostgresDatabaseSession(kind string) bool {
+	switch strings.ToLower(kind) {
+	case "postgresql", "kingbase", "opengauss", "timescaledb", "greenplum":
+		return true
+	}
+	return false
 }
 
 func (ds *DatabaseService) ExecuteQuery(sessionID, query string) (*QueryResult, error) {
@@ -853,7 +912,7 @@ func (ds *DatabaseService) GetTableDDLInSchema(sessionID, database, schemaName, 
 	}
 	if ds.gateway != nil {
 		switch session.Config.DBType {
-		case "mysql", "mariadb", "tidb", "oceanbase", "doris", "starrocks":
+		case "mysql", "mariadb", "percona", "tidb", "oceanbase", "doris", "starrocks":
 			escapedTable := escapeMySQLIdentifier(table)
 			query := fmt.Sprintf("SHOW CREATE TABLE `%s`", escapedTable)
 			if database != "" {

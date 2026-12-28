@@ -113,6 +113,10 @@ func mongoNativeURI(cfg NativeDatabaseConfig) string {
 	uri := &url.URL{Scheme: "mongodb", Host: net.JoinHostPort(host, strconv.Itoa(port))}
 	if cfg.User != "" {
 		uri.User = url.UserPassword(cfg.User, cfg.Password)
+		if source := strings.TrimSpace(cfg.Database); source != "" {
+			uri.RawQuery = url.Values{"authSource": {source}}.Encode()
+			uri.Path = "/"
+		}
 	}
 	return uri.String()
 }

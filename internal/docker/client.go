@@ -197,6 +197,7 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSumma
 func mapContainerSummary(item containerJSON) ContainerSummary {
 	return ContainerSummary{
 		ID:      shortContainerID(item.ID),
+		FullID:  item.ID,
 		Name:    containerName(item.Names),
 		Image:   item.Image,
 		Status:  item.Status,

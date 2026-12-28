@@ -80,6 +80,22 @@ func (*rabbitMQNativeSession) ListSecondaryResources(context.Context, string) ([
 
 func (s *rabbitMQNativeSession) Close() error { return s.client.Close() }
 
+// DescribeSession 仅从当前虚拟主机的管理接口读取队列指标，不消费任何消息。
+func (s *rabbitMQNativeSession) DescribeSession(ctx context.Context) (NativeResourceDetails, error) {
+	client, ok := s.client.(interface {
+		fetchQueues(context.Context) ([]rabbitMQQueueInfo, error)
+	})
+	if !ok {
+		return NativeResourceDetails{}, ErrNativeOperationUnsupported
+	}
+	rows, err := client.fetchQueues(ctx)
+	if err != nil {
+		return NativeResourceDetails{}, err
+	}
+	data, err := json.Marshal(rows)
+	return NativeResourceDetails{Kind: NativeResourceKindCollection, Summary: fmt.Sprintf("%d 个队列", len(rows)), Content: string(data)}, err
+}
+
 func (s *rabbitMQNativeSession) DescribeResource(ctx context.Context, _ string, name string) (NativeResourceDetails, error) {
 	return s.client.DescribeQueue(ctx, name)
 }
@@ -202,6 +218,11 @@ func (c *rabbitMQClient) DescribeQueue(ctx context.Context, name string) (Native
 			"durable":    item.Durable,
 			"autoDelete": item.AutoDelete,
 			"messages":   item.Messages,
+			"ready":      item.Ready,
+			"unacked":    item.Unacked,
+			"state":      item.State,
+			"node":       item.Node,
+			"queueType":  item.QueueType,
 			"consumers":  item.Consumers,
 		})
 		if err != nil {
@@ -210,7 +231,7 @@ func (c *rabbitMQClient) DescribeQueue(ctx context.Context, name string) (Native
 		return NativeResourceDetails{
 			Kind:    NativeResourceKindCollection,
 			Name:    name,
-			Summary: fmt.Sprintf("消息 %d · 消费者 %d", item.Messages, item.Consumers),
+			Summary: fmt.Sprintf("消息 %s · 消费者 %s", queueMetric(item.Messages), queueMetric(item.Consumers)),
 			Content: string(content),
 		}, nil
 	}
@@ -225,13 +246,25 @@ func (c *rabbitMQClient) Close() error {
 	return nil
 }
 
+func queueMetric[T int | int64](value *T) string {
+	if value == nil {
+		return "—"
+	}
+	return fmt.Sprint(*value)
+}
+
 type rabbitMQQueueInfo struct {
 	Name       string `json:"name"`
 	Vhost      string `json:"vhost"`
 	Durable    bool   `json:"durable"`
 	AutoDelete bool   `json:"auto_delete"`
-	Messages   int    `json:"messages"`
-	Consumers  int    `json:"consumers"`
+	Messages   *int64 `json:"messages"`
+	Consumers  *int   `json:"consumers"`
+	Ready      *int64 `json:"messages_ready"`
+	Unacked    *int64 `json:"messages_unacknowledged"`
+	State      string `json:"state"`
+	Node       string `json:"node"`
+	QueueType  string `json:"type"`
 }
 
 func (c *rabbitMQClient) fetchQueues(ctx context.Context) ([]rabbitMQQueueInfo, error) {

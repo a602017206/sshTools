@@ -14,6 +14,7 @@ func TestAssetProbeTargetsFromConnectionsSkipsExcluded(t *testing.T) {
 		{ID: "keep", Host: "10.0.0.1", Port: 22, Metadata: onBoard},
 		{ID: "skip", Host: "10.0.0.2", Port: 22, Metadata: map[string]string{AssetWallOnBoardMetaKey: "true", AssetWallExcludedMetaKey: "true"}},
 		{ID: "keep2", Host: "10.0.0.3", Port: 3306, Metadata: map[string]string{AssetWallOnBoardMetaKey: "true", AssetWallExcludedMetaKey: "false"}},
+		{ID: "via-jump", Host: "internal", Port: 22, Metadata: map[string]string{AssetWallOnBoardMetaKey: "true", "jump_connection_id": "keep"}},
 		{ID: "offboard", Host: "10.0.0.4", Port: 22},
 	}
 	targets := assetProbeTargetsFromConnections(conns)

@@ -23,8 +23,8 @@ test('已知数据库类型返回专属图标 kind', () => {
 });
 
 test('数据库类型标签用于图标 tooltip', () => {
-  assert.equal(databaseTypeLabel('redis'), 'Redis / KeyDB');
-  assert.equal(databaseTypeLabel('elasticsearch'), 'Elasticsearch / OpenSearch');
+  assert.equal(databaseTypeLabel('redis'), 'Redis');
+  assert.equal(databaseTypeLabel('elasticsearch'), 'Elasticsearch');
   assert.equal(databaseTypeLabel('custom'), 'CUSTOM');
   assert.equal(databaseTypeLabel(''), 'Database');
 });

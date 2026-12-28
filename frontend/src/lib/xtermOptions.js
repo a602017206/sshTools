@@ -7,6 +7,7 @@ export function createXtermOptions({ fontSize, fontFamily, theme }) {
     fontSize,
     fontFamily,
     theme,
+    allowTransparency: true,
     allowProposedApi: true,
     scrollback: 1000,
     scrollOnUserInput: true,

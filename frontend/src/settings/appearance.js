@@ -231,6 +231,48 @@ export function resolveTheme(themeMode, explicitTheme) {
   return 'dark';
 }
 
+export const WORKSPACE_STYLES = [
+  { id: 'classic', label: '经典', effect: '柔光呼吸' },
+  { id: 'aurora', label: '极光', effect: '极光流动' },
+  { id: 'alpine', label: '山岚', effect: '山间浮雾' },
+  { id: 'blueprint', label: '蓝图', effect: '网格扫光' },
+  { id: 'sunset', label: '落日', effect: '日晕明暗变化' }
+];
+
+export function resolveWorkspaceStyle(id) {
+  return WORKSPACE_STYLES.find(style => style.id === id) || WORKSPACE_STYLES[0];
+}
+
+export const GLASS_DEFAULTS = {
+  terminal_transparency: 24,
+  terminal_blur: 8,
+  panel_transparency: 16,
+  panel_blur: 10
+};
+
+export function workspaceGlassSettings(settings = {}) {
+  const result = {};
+  for (const [key, fallback] of Object.entries(GLASS_DEFAULTS)) {
+    const value = settings[key];
+    const limit = key.endsWith('_blur') ? 32 : 100;
+    result[key] = Number.isFinite(value) ? Math.min(limit, Math.max(0, Math.trunc(value))) : fallback;
+  }
+  return result;
+}
+
+// 滑动时只更新合成层，不触发所有终端的字体、行列和主题重算。
+export function applyWorkspaceGlass(settings) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const glass = workspaceGlassSettings(settings);
+  for (const kind of ['terminal', 'panel']) {
+    const transparency = glass[`${kind}_transparency`];
+    const blur = glass[`${kind}_blur`];
+    root.style.setProperty(`--${kind}-transparency`, `${transparency}%`);
+    root.style.setProperty(`--${kind}-filter`, transparency && blur ? `blur(${blur}px)` : 'none');
+  }
+}
+
 export function applyAppearanceSettings(settings) {
   if (typeof document === 'undefined') {
     return;
@@ -265,6 +307,8 @@ export function applyAppearanceSettings(settings) {
   root.style.setProperty('--terminal-font-family', settings.terminal_font_family || 'Menlo, Monaco, "Courier New", monospace');
   root.style.setProperty('--terminal-font-size', `${terminalFontSize}px`);
   root.style.fontSize = `${appFontSize}px`;
+  root.dataset.workspaceStyle = resolveWorkspaceStyle(settings.workspace_style).id;
+  root.dataset.ambientEffects = String(settings.ambient_effects === true);
   root.dataset.compact = settings.compact_mode ? 'true' : 'false';
   root.dataset.reducedMotion = settings.reduced_motion ? 'true' : 'false';
 
@@ -277,6 +321,7 @@ export function applyAppearanceSettings(settings) {
   root.style.setProperty('--ops-terminal-bg', terminalSurface.background);
   root.style.setProperty('--ops-terminal-border', terminalSurface.border);
 
+  applyWorkspaceGlass(settings);
   applyBackgroundImage(settings);
 
   window.dispatchEvent(new CustomEvent('app:appearance-updated', { detail: settings }));
@@ -315,6 +360,9 @@ export function getDefaultAppSettings() {
     terminal_font_family: TERMINAL_FONT_PRESETS[1].value,
     terminal_font_size: 14,
     accent_color: 'teal',
+    workspace_style: 'classic',
+    ambient_effects: false,
+    ...GLASS_DEFAULTS,
     compact_mode: false,
     reduced_motion: false,
     sidebar_width: 260,
@@ -333,6 +381,7 @@ export function getDefaultAppSettings() {
     session_log_enabled: true,
     session_log_retention_days: 30,
     session_log_redact_enabled: true,
+    hide_ops_commands: false,
     command_suggest_enabled: true,
     command_suggest_limit: 8,
     command_suggest_tab_accept: false,

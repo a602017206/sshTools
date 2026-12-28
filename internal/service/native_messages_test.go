@@ -143,3 +143,19 @@ func TestRocketSampleRespectsRetainedRange(t *testing.T) {
 		}
 	}
 }
+
+func TestMessagePreviewUTF8Boundary(t *testing.T) {
+	for _, suffix := range []string{"中", "😀", "é"} {
+		for n := 1; n < len(suffix); n++ {
+			prefix := strings.Repeat("a", maxPreviewBytes-n)
+			input := prefix + suffix
+			row := previewMessage([]byte(input))
+			if !row.Truncated || row.Binary || row.Bytes != len(input) || row.Value != prefix {
+				t.Errorf("字符 %q 在第 %d 字节被截断", suffix, n)
+			}
+		}
+	}
+	if !previewMessage(append([]byte(strings.Repeat("a", maxPreviewBytes-1)), 0xff, 1)).Binary {
+		t.Error("非法 UTF-8 应保留二进制预览")
+	}
+}

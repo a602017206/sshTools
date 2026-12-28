@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -50,6 +51,7 @@ type Engine struct {
 	remote RemoteListenerFactory
 	closed bool
 	rules  map[string]*ruleEntry
+	order  []string
 }
 
 func NewEngine(sshDialer Dialer, remote RemoteListenerFactory) *Engine {
@@ -75,9 +77,20 @@ func (e *Engine) StartRule(rule config.TunnelRule) error {
 	if e.closed {
 		return fmt.Errorf("隧道已关闭")
 	}
-	existing := e.rules[rule.ID]
-	if existing != nil && existing.ln != nil {
+	entry := e.rules[rule.ID]
+	if entry != nil && entry.ln != nil {
 		return fmt.Errorf("规则「%s」已在运行", rule.Name)
+	}
+	// 首次监听失败也要保留规则，否则界面会少算总数，且无法重试。
+	if entry == nil {
+		entry = &ruleEntry{conns: make(map[net.Conn]struct{})}
+		e.rules[rule.ID] = entry
+		e.order = append(e.order, rule.ID)
+	}
+	entry.rule = rule
+	failed := func(err error) error {
+		entry.last = err.Error()
+		return err
 	}
 	addr := net.JoinHostPort(rule.ListenHost, strconv.Itoa(rule.ListenPort))
 	for id, other := range e.rules {
@@ -85,7 +98,7 @@ func (e *Engine) StartRule(rule config.TunnelRule) error {
 			continue
 		}
 		if other.listenAddr() == addr {
-			return fmt.Errorf("监听地址 %s 已被规则「%s」占用", addr, other.rule.Name)
+			return failed(fmt.Errorf("监听地址 %s 已被规则「%s」占用", addr, other.rule.Name))
 		}
 	}
 
@@ -93,25 +106,16 @@ func (e *Engine) StartRule(rule config.TunnelRule) error {
 	var err error
 	if rule.Kind == config.TunnelKindRemote {
 		if e.remote == nil {
-			return fmt.Errorf("远程转发不可用")
+			return failed(fmt.Errorf("远程转发不可用"))
 		}
 		ln, err = e.remote.Listen("tcp", addr)
 	} else {
 		ln, err = net.Listen("tcp", addr)
 	}
 	if err != nil {
-		if existing != nil {
-			existing.last = err.Error()
-		}
-		return fmt.Errorf("监听 %s 失败: %w", addr, err)
+		return failed(fmt.Errorf("监听 %s 失败: %w", addr, err))
 	}
 
-	entry := existing
-	if entry == nil {
-		entry = &ruleEntry{conns: map[net.Conn]struct{}{}}
-		e.rules[rule.ID] = entry
-	}
-	entry.rule = rule
 	entry.ln = ln
 	entry.last = ""
 	go e.serve(rule.ID, ln)
@@ -150,6 +154,9 @@ func (e *Engine) RemoveRule(id string) error {
 	}
 	e.mu.Lock()
 	delete(e.rules, id)
+	if i := slices.Index(e.order, id); i >= 0 {
+		e.order = slices.Delete(e.order, i, i+1)
+	}
 	e.mu.Unlock()
 	return nil
 }
@@ -232,7 +239,8 @@ func (e *Engine) List() []RuleStatus {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out := make([]RuleStatus, 0, len(e.rules))
-	for _, entry := range e.rules {
+	for _, id := range e.order {
+		entry := e.rules[id]
 		out = append(out, RuleStatus{Rule: entry.rule, Running: entry.ln != nil, Error: entry.last})
 	}
 	return out

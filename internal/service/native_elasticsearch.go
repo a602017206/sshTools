@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -111,6 +112,28 @@ func (elasticsearchGoClientFactory) New(cfg NativeDatabaseConfig) (Elasticsearch
 	if port == 0 {
 		port = 9200
 	}
+	// OpenSearch 使用通用 REST 协议，保留自己的产品标识及认证信息。
+	if cfg.Type == NativeDatabaseTypeOpenSearch {
+		scheme := "http"
+		if strings.HasPrefix(host, "https://") {
+			host = strings.TrimPrefix(host, "https://")
+			scheme = "https"
+		}
+		host = strings.TrimPrefix(host, "http://")
+		if host == "" || strings.Trim(host, "[]") == "" || strings.ContainsAny(host, "/?#@") || (strings.Contains(host, ":") && net.ParseIP(strings.Trim(host, "[]")) == nil) {
+			return nil, fmt.Errorf("请单独填写 OpenSearch 主机和端口")
+		}
+		endpoint := &url.URL{Scheme: scheme, Host: net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))}
+		transport := http.DefaultTransport
+		if base, ok := transport.(*http.Transport); ok {
+			transport = base.Clone()
+		}
+		return &elasticsearchGoClient{
+			openSearch: &http.Client{Transport: transport, Timeout: cfg.Timeout,
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
+			endpoint: endpoint, user: cfg.User, password: cfg.Password,
+		}, nil
+	}
 	endpoint := (&url.URL{Scheme: "http", Host: host + ":" + strconv.Itoa(port)}).String()
 	client, err := elasticsearch.NewClient(elasticsearch.Config{
 		Addresses: []string{endpoint},
@@ -124,7 +147,10 @@ func (elasticsearchGoClientFactory) New(cfg NativeDatabaseConfig) (Elasticsearch
 }
 
 type elasticsearchGoClient struct {
-	client *elasticsearch.Client
+	client         *elasticsearch.Client
+	openSearch     *http.Client
+	endpoint       *url.URL
+	user, password string
 }
 
 func (c *elasticsearchGoClient) Ping(ctx context.Context) error {
@@ -161,6 +187,10 @@ func (c *elasticsearchGoClient) ListIndices(ctx context.Context) ([]string, erro
 }
 
 func (c *elasticsearchGoClient) Close() error {
+	if c.openSearch != nil {
+		c.openSearch.CloseIdleConnections()
+		return nil
+	}
 	c.client.Close(context.Background())
 	return nil
 }
@@ -209,25 +239,31 @@ func (c *elasticsearchGoClient) DescribeCluster(ctx context.Context) (NativeReso
 	if err != nil {
 		return NativeResourceDetails{}, err
 	}
-	nodes, err := c.fetchClusterNodes(ctx)
-	if err != nil {
-		return NativeResourceDetails{}, err
+	nodes, nodeErr := c.fetchClusterNodes(ctx)
+	if ctx.Err() != nil {
+		return NativeResourceDetails{}, ctx.Err()
 	}
 
 	payload := map[string]any{
-		"clusterName": orDefault(info["cluster_name"], ""),
-		"version":     nestedString(info, "version", "number"),
-		"tagline":     orDefault(info["tagline"], ""),
-		"health":      orDefault(health["status"], "unknown"),
-		"nodeCount":   len(nodes),
-		"nodes":       nodes,
-		"numberOfNodes":         health["number_of_nodes"],
-		"numberOfDataNodes":     health["number_of_data_nodes"],
-		"activePrimaryShards":   health["active_primary_shards"],
-		"activeShards":          health["active_shards"],
-		"relocatingShards":      health["relocating_shards"],
-		"initializingShards":    health["initializing_shards"],
-		"unassignedShards":      health["unassigned_shards"],
+		"clusterName":         orDefault(info["cluster_name"], ""),
+		"clusterId":           orDefault(info["cluster_uuid"], ""),
+		"version":             nestedString(info, "version", "number"),
+		"tagline":             orDefault(info["tagline"], ""),
+		"health":              orDefault(health["status"], "unknown"),
+		"nodeCount":           len(nodes),
+		"nodes":               nodes,
+		"numberOfNodes":       health["number_of_nodes"],
+		"numberOfDataNodes":   health["number_of_data_nodes"],
+		"activePrimaryShards": health["active_primary_shards"],
+		"activeShards":        health["active_shards"],
+		"relocatingShards":    health["relocating_shards"],
+		"initializingShards":  health["initializing_shards"],
+		"unassignedShards":    health["unassigned_shards"],
+	}
+	// 集群健康和节点明细可能使用不同权限。
+	if nodeErr != nil {
+		payload["nodeError"] = nodeErr.Error()
+		payload["nodeCount"] = health["number_of_nodes"]
 	}
 	content, err := json.Marshal(payload)
 	if err != nil {
@@ -269,15 +305,15 @@ func (c *elasticsearchGoClient) fetchIndexCatStats(ctx context.Context, name str
 	}
 	row := rows[0]
 	return map[string]string{
-		"index":         row["index"],
-		"health":        row["health"],
-		"status":        row["status"],
-		"primaries":     row["pri"],
-		"replicas":      row["rep"],
-		"docsCount":     row["docs.count"],
-		"docsDeleted":   row["docs.deleted"],
-		"storeSize":     row["store.size"],
-		"priStoreSize":  row["pri.store.size"],
+		"index":        row["index"],
+		"health":       row["health"],
+		"status":       row["status"],
+		"primaries":    row["pri"],
+		"replicas":     row["rep"],
+		"docsCount":    row["docs.count"],
+		"docsDeleted":  row["docs.deleted"],
+		"storeSize":    row["store.size"],
+		"priStoreSize": row["pri.store.size"],
 	}, nil
 }
 

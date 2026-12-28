@@ -1,0 +1,111 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+var desktopSuite string
+var setupTest func(context.Context, map[string]string)
+
+// 只复制到临时构建目录。只接收进度和退出状态，不替换任何应用绑定。
+func desktopTest(ctx context.Context) {
+	cfg := map[string]string{}
+	if setupTest != nil {
+		setupTest(ctx, cfg)
+	}
+	folder := "scripts/desktop-db"
+	keys := "DB_SECRET OG_SECRET KB_SECRET POSTGRESQL_PORT KINGBASE_PORT OPENGAUSS_PORT MONGODB_PORT"
+	if desktopSuite == "middleware" {
+		folder = "scripts/desktop-middleware"
+		keys = "MIDDLEWARE RABBIT_PASSWORD KAFKA_PASSWORD PROBE_ID TTY_ID"
+		if os.Getenv("QA_KAFKA_ONLY") == "1" {
+			keys = "MIDDLEWARE KAFKA_ONLY"
+		} else if os.Getenv("QA_MONITORS") != "" {
+			keys = "MIDDLEWARE MONITORS"
+		}
+	} else if desktopSuite == "ssh" {
+		folder = "scripts/desktop-ssh"
+		keys = "SSH_PORT SSH_PASSWORD ENGINE_PORT ENGINE_USER MIDDLEWARE PROBE_ID TTY_ID"
+		if os.Getenv("QA_RESILIENCE") == "1" {
+			keys = "SSH_PORT SSH_PASSWORD KEY_SECRET"
+		}
+	}
+	for _, key := range strings.Fields(keys) {
+		cfg[key] = os.Getenv("QA_" + key)
+		if cfg[key] == "" {
+			panic("缺少 " + key)
+		}
+	}
+	controls, err := os.ReadFile("scripts/desktop-qa/controls.js")
+	if err != nil {
+		panic(err)
+	}
+	if desktopSuite == "middleware" || desktopSuite == "ssh" {
+		dockerCase, err := os.ReadFile("scripts/desktop-qa/docker.js")
+		if err != nil {
+			panic(err)
+		}
+		controls = append(controls, dockerCase...)
+	}
+	script, err := os.ReadFile(folder + "/scenarios.js")
+	if err != nil {
+		panic(err)
+	}
+	if desktopSuite == "ssh" && os.Getenv("QA_RESILIENCE") == "1" {
+		more, err := os.ReadFile(folder + "/resilience.js")
+		if err != nil {
+			panic(err)
+		}
+		script = append(script, more...)
+		if os.Getenv("QA_MULTI") == "1" {
+			extra, err := os.ReadFile(folder + "/multi.js")
+			if err != nil {
+				panic(err)
+			}
+			script = append(script, extra...)
+		}
+	}
+	script = append(controls, script...)
+	raw, _ := json.Marshal(cfg)
+	// WebView 退到后台时 JS 短计时器会被限速。测试步骤串行，任一时刻仅等待一次唤醒。
+	runtime.EventsOn(ctx, "qa-wait", func(data ...any) {
+		if len(data) != 1 {
+			return
+		}
+		ms, ok := data[0].(float64)
+		if !ok || ms < 1 || ms > 1000 {
+			return
+		}
+		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
+			runtime.EventsEmit(ctx, "qa-wake")
+		})
+	})
+	runtime.EventsOn(ctx, "qa-log", func(data ...any) {
+		line := fmt.Sprint(data...)
+		for _, key := range []string{"DB_SECRET", "OG_SECRET", "KB_SECRET", "RABBIT_PASSWORD", "KAFKA_PASSWORD", "SSH_PASSWORD", "KEY_SECRET"} {
+			if cfg[key] != "" {
+				line = strings.ReplaceAll(line, cfg[key], "***")
+			}
+		}
+		fmt.Println("QA", line)
+	})
+	runtime.EventsOnce(ctx, "qa-finish", func(data ...any) {
+		if len(data) == 1 && data[0] == true {
+			fmt.Println("QA PASS")
+		}
+		runtime.Quit(ctx)
+	})
+	go func() {
+		time.Sleep(10 * time.Minute)
+		fmt.Println("QA TIMEOUT")
+		runtime.Quit(ctx)
+	}()
+	runtime.WindowExecJS(ctx, "(async cfg => {\n"+string(script)+"\n})("+string(raw)+").then(()=>window.runtime.EventsEmit('qa-finish',true)).catch(err=>{window.runtime.EventsEmit('qa-log',String(err)+' '+err.stack);window.runtime.EventsEmit('qa-finish',false)})")
+}

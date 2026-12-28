@@ -53,13 +53,6 @@ func defaultDockerSSHFactory(cfg *ssh.Config) (dockerSSHSession, error) {
 	return client, nil
 }
 
-// dockerAssetStore resolves saved SSH assets and their credentials.
-// ConnectionService satisfies it.
-type dockerAssetStore interface {
-	GetConnection(id string) (config.ConnectionConfig, error)
-	GetPassword(connectionID string) (string, error)
-}
-
 // DockerConnectOptions is the parsed form of a docker ConnectionConfig.
 type DockerConnectOptions struct {
 	Transport       string // local | ssh | tcp
@@ -143,7 +136,7 @@ func (s *dockerSession) close() error {
 
 // DockerService manages Docker connections (local socket, TCP, SSH tunnel).
 type DockerService struct {
-	assets   dockerAssetStore
+	assets   sshAssetStore
 	newSSH   sshFactory
 	mu       sync.Mutex
 	sessions map[string]*dockerSession
@@ -153,11 +146,11 @@ type DockerService struct {
 
 // NewDockerService creates a DockerService. assets may be nil when only local/tcp
 // transports are used.
-func NewDockerService(assets dockerAssetStore) *DockerService {
+func NewDockerService(assets sshAssetStore) *DockerService {
 	return newDockerServiceWithFactory(assets, defaultDockerSSHFactory)
 }
 
-func newDockerServiceWithFactory(assets dockerAssetStore, factory sshFactory) *DockerService {
+func newDockerServiceWithFactory(assets sshAssetStore, factory sshFactory) *DockerService {
 	return &DockerService{
 		assets:   assets,
 		newSSH:   factory,
@@ -450,6 +443,15 @@ func (s *DockerService) sshConfigFor(opts DockerConnectOptions) (*ssh.Config, er
 		port = 22
 	}
 	cfg := &ssh.Config{Host: asset.Host, Port: port, User: asset.User}
+	if store, ok := s.assets.(*ConnectionService); ok {
+		cfg.HostKeys = store.HostKeys
+	}
+	if id := asset.Metadata["jump_connection_id"]; id != "" {
+		cfg.Jump, err = sshJumpConfig(s.assets, id, "")
+		if err != nil {
+			return nil, err
+		}
+	}
 	if asset.AuthType == "key" {
 		cfg.KeyPath = asset.KeyPath
 	} else {
@@ -517,10 +519,11 @@ func listContainersCLI(sess dockerSSHSession, all bool) ([]docker.ContainerSumma
 	if sess == nil {
 		return nil, fmt.Errorf("docker: CLI 模式缺少 SSH 会话")
 	}
-	cmd := "docker ps --format '{{json .}}'"
+	cmd := "docker ps"
 	if all {
-		cmd = "docker ps -a --format '{{json .}}'"
+		cmd += " -a"
 	}
+	cmd += " --no-trunc --format '{{json .}}'"
 	out, err := combinedOutputWithTimeout(sess, cmd, dockerOpTimeout)
 	text := string(out)
 	if err != nil {

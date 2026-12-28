@@ -85,9 +85,14 @@ func newJDBCError(message string, cause error) *JDBCError {
 		"i/o timeout", "query timeout"):
 		code = JDBCErrorQueryTimeout
 		friendly = "查询执行超时：数据库响应过慢，或同一连接上并发请求导致阻塞。请稍后重试；若持续超时，可先关闭其他表页再打开。"
+	case strings.Contains(normalized, "no database selected"):
+		code = JDBCErrorQueryFailed
+		friendly = "未选择数据库。请从目标库新建查询，或先执行 USE 选择数据库。"
+	case strings.Contains(normalized, "relation ") && strings.Contains(normalized, "does not exist"):
+		code = JDBCErrorQueryFailed
 	case containsAny(normalized,
 		"ora-", "sql command not properly ended", "00933",
-		"syntax error", "sqlstate"):
+		"syntax error", "sqlstate", "operator does not exist", "操作符不存在", "运算符不存在"):
 		code = JDBCErrorQueryFailed
 	}
 

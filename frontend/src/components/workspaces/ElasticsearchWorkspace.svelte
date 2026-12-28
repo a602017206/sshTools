@@ -2,6 +2,8 @@
   import { stringify } from 'lossless-json';
   import Dialog from '../ui/Dialog.svelte';
   import DatabaseTypeIcon from '../icons/DatabaseTypeIcon.svelte';
+  import CopyValue from '../ui/CopyValue.svelte';
+  import DocumentFields from './DocumentFields.svelte';
   import JsonEditor from './JsonEditor.svelte';
   import ResourceBrowser from './ResourceBrowser.svelte';
   import ElasticsearchTemplates from './ElasticsearchTemplates.svelte';
@@ -9,12 +11,19 @@
   import ElasticsearchDiscoverTools from './ElasticsearchDiscoverTools.svelte';
   import ElasticsearchCharts from './ElasticsearchCharts.svelte';
   import ElasticsearchAnalyzer from './ElasticsearchAnalyzer.svelte';
+  import ServiceMetrics from './ServiceMetrics.svelte';
   import ElasticsearchMonitor from './ElasticsearchMonitor.svelte';
   import {
-    discoverFields, discoverConditions, buildDiscoverRequest, emptyDiscoverView, savedSearchKey, columnText
+    discoverFields, discoverConditions, buildDiscoverRequest, emptyDiscoverView, savedSearchKey, columnText, searchPage
   } from '../../lib/elasticsearchDiscover.js';
   import './workspace.css';
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
+  import OperationResults from './OperationResults.svelte';
+  import ElasticsearchRequestEditor from './ElasticsearchRequestEditor.svelte';
+  import {
+    scanRequests, currentRequest, prepareRequests, requestText, maxRequests, needsConfirmation
+  } from '../../lib/elasticsearchConsole.js';
+  import { runSeries, esHint } from '../../lib/operationSeries.js';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import { nativeDatabaseWorkspace } from '../../lib/nativeDatabaseWorkspace.js';
   import { copilotStore } from '../../stores/copilot.js';
@@ -53,6 +62,8 @@
   let startFrom = 0;
   let history = [];
   let fieldSearch = '';
+  let pageSearch = '';
+  let expanded = new Set();
   let queryFrom = 0;
   let querySize = 20;
   let result = null;
@@ -69,10 +80,12 @@
   let lastQuery = '';
   let lastSize = 20;
   let metadataError = '';
-  const tabs = { discover: 'Discover', index: '索引管理', templates: '模板管理', monitor: '集群监控', devtools: 'Dev Tools' };
+  const tabs = { discover: 'Discover', index: '索引管理', templates: '模板管理', monitor: '集群监控', aliases: '索引别名', pools: '线程池', devtools: 'Dev Tools' };
+  let monitorMounted = false;
+  $: if (activeTab === 'monitor') monitorMounted = true;
   let sessionOverview = null;
   let overviewError = '';
-  let overviewRevision = 0;
+  let overviewRequest;
   let view = emptyDiscoverView();
   let chart = {};
   let showDSL = true;
@@ -83,10 +96,19 @@
   $: outdated = !!result && conditions !== lastConditions;
   $: storageKey = savedSearchKey(dbConfig, selectedResource);
 
-  let devMethod = 'GET';
-  let devPath = '/_cluster/health';
-  let devBody = '';
-  let devResult = '';
+  let devEditor;
+  let devText = '';
+  let devRange = {anchor:0,head:0,empty:true};
+  let devTouched = false;
+  let responses;
+  $: blocks = scanRequests(devText);
+  $: current = currentRequest(blocks,devRange.head);
+  $: selectedCount = devRange.empty ? 0 : blocks.filter(b => b.from < devRange.to && b.to > devRange.from).length;
+  let devResults = [];
+  let queue = [];
+  let queuedWrite = null;
+  let stopRequests = false;
+  onDestroy(() => stopRequests = true);
   let showCreateIndex = false;
   let newIndexName = '';
   let newIndexBody = '{\n  "settings": { "number_of_shards": 1, "number_of_replicas": 0 }\n}';
@@ -94,6 +116,7 @@
   $: databaseType = dbConfig?.metadata?.db_type || 'elasticsearch';
   $: workspace = nativeDatabaseWorkspace(databaseType || 'elasticsearch');
   $: queryHits = result ? parseElasticsearchQueryHits(result) : [];
+  $: visibleHits = searchPage(queryHits, pageSearch);
   $: total = result?.total?.value ?? result?.total;
   $: if (activeTab === 'templates') templatesMounted = true;
   $: clusterOverview = sessionOverview ? parseElasticsearchClusterOverview(sessionOverview.content) : null;
@@ -103,14 +126,14 @@
       objectKind: selectedResource ? 'index' : '',
       objectName: selectedResource || '',
       objectParent: '',
-      editorContent: activeTab === 'devtools' ? editorContext(devMethod, devPath, devBody) : activeTab === 'templates' ? '' : queryText
+      editorContent: activeTab === 'devtools' ? editorContext(devText,current) : activeTab === 'templates' ? '' : queryText
     });
   }
 
   onMount(() => {
     loadResources();
     const handleApplyNative = (event) => {
-      if (saving || !event?.detail || event.detail.sessionId !== sessionId) return;
+      if (saving || queuedWrite || !event?.detail || event.detail.sessionId !== sessionId) return;
       const next = applyNativeArtifactToElasticsearch(event.detail.artifact, {
         selectedResource,
         activeTab,
@@ -119,10 +142,7 @@
         esDocumentBody,
         showCreateIndex,
         newIndexName,
-        newIndexBody,
-        devMethod,
-        devPath,
-        devBody
+        newIndexBody
       });
       if (next.selectedResource && next.selectedResource !== selectedResource) selectResource(next.selectedResource);
       if (event.detail.artifact?.type === 'native_mutation') {
@@ -141,16 +161,22 @@
       showCreateIndex = Boolean(next.showCreateIndex);
       newIndexName = next.newIndexName ?? newIndexName;
       newIndexBody = next.newIndexBody ?? newIndexBody;
-      devMethod = next.devMethod ?? devMethod;
-      devPath = next.devPath ?? devPath;
-      devBody = next.devBody ?? devBody;
+      if (next.devMethod && next.devPath) {
+        if (/[\r\n]/.test(next.devMethod + next.devPath)) {
+          errorMessage = '请求方法和路径必须在同一行';
+          return;
+        }
+        fillRequest({method:next.devMethod,path:next.devPath,body:next.devBody});
+      }
       actionMessage = next.actionMessage || '';
       errorMessage = next.errorMessage || '';
+      return next;
     };
 
     const handleExecuteNative = async (event) => {
-      if (saving || !event?.detail || event.detail.sessionId !== sessionId) return;
-      handleApplyNative(event);
+      if (saving || queuedWrite || !event?.detail || event.detail.sessionId !== sessionId) return;
+      const applied = handleApplyNative(event);
+      if (!applied || applied.errorMessage) return;
       const artifact = event.detail.artifact;
       if (!artifact) return;
       if (String(artifact.type || '').toLowerCase() === 'native_mutation') {
@@ -159,7 +185,12 @@
         return;
       }
       if (activeTab === 'devtools') {
-        await runDevTools();
+        // 助手只执行这一条提案，不能带上编辑器里的其他草稿。
+        if (applied.devMethod && applied.devPath) {
+          const text = requestText({method:applied.devMethod,path:applied.devPath,body:applied.devBody});
+          try { await runDevTools(prepareRequests(text)); }
+          catch (e) { errorMessage = e.message; }
+        }
       } else {
         await runElasticsearchQuery();
       }
@@ -174,22 +205,27 @@
   });
 
 
-  function editorContext(method, path, body) {
+  function editorContext(text, block) {
+    if (!block?.path) return '';
+    const { method, path, bodyFrom, to } = block;
+    const body = bodyFrom == null ? '' : text.slice(bodyFrom,to).trim();
     try { return buildElasticsearchDevToolsQuery(method, path, body); }
     catch { return JSON.stringify({ method, path, body }); }
   }
 
-  async function refreshOverview() {
-    const revision = ++overviewRevision;
-    overviewError = '';
-    try {
-      const next = await window.wailsBindings.DescribeNativeDatabaseSession(sessionId);
-      if (revision === overviewRevision) sessionOverview = next;
-    } catch (e) {
-      if (revision !== overviewRevision) return;
-      sessionOverview = null;
+  function refreshOverview() {
+    if (overviewRequest) return overviewRequest;
+    overviewRequest = window.wailsBindings.DescribeNativeDatabaseSession(sessionId).then(next => {
+      const data = JSON.parse(next.content);
+      if (!data?.health && !Array.isArray(data?.nodes)) throw Error('未返回集群健康状态');
+      sessionOverview = next;
+      overviewError = '';
+      return data;
+    }).catch(e => {
       overviewError = '集群概览读取失败 · ' + (e?.message || e);
-    }
+      return null;
+    }).finally(() => { overviewRequest = null; });
+    return overviewRequest;
   }
 
   async function loadResources(preferred = selectedResource) {
@@ -197,7 +233,7 @@
     loading = true;
     errorMessage = '';
     const api = window.wailsBindings;
-    refreshOverview();
+    if (activeTab !== 'monitor') refreshOverview();
     try {
       resources = await api.ListNativeDatabaseResources(sessionId) || [];
       const next = resources.find(r => r.name === preferred) || resources.find(r => !r.name.startsWith('.')) || resources[0];
@@ -223,7 +259,10 @@
       showDSL = true;
       esDocumentId = '';
       esDocumentBody = '{}';
-      if (!devBody && devMethod === 'GET') devPath = name ? '/' + name + '/_search' : '/_cluster/health';
+      if (!devTouched && !devEditor) {
+        devText = name ? 'GET /' + name + '/_search\n' + defaultQuery : 'GET /_cluster/health';
+        devRange = {anchor:0,head:0,empty:true};
+      }
     }
     details = null;
     metadataError = '';
@@ -244,11 +283,20 @@
   function restoreRequest(event) {
     const entry = history[event.currentTarget.value];
     if (!entry) return;
-    devMethod = entry.method;
-    devPath = entry.path;
-    devBody = entry.body;
-    devResult = errorMessage = actionMessage = '';
+    fillRequest(entry);
     event.currentTarget.value = '';
+  }
+
+  function fillRequest(entry) {
+    const text = requestText(entry);
+    if (devEditor) devEditor.append(text,!devTouched || !devText.trim());
+    else {
+      devText = devTouched && devText.trim() ? devText + '\n\n' + text : text;
+      const from = devText.length - text.length;
+      devRange = {anchor:from,head:devText.length,from,to:devText.length,empty:false};
+    }
+    devTouched = true;
+    errorMessage = actionMessage = '';
   }
 
   function restoreSearch(entry) {
@@ -293,6 +341,8 @@
       rememberRequest({ method: 'POST', path: '/' + name + '/_search', body });
       if (name !== selectedResource) return;
       result = parsePreciseJSON(response.content);
+      expanded = new Set();
+      pageSearch = '';
       queryFrom = from;
       startFrom = from;
       chart = request.chart;
@@ -306,26 +356,49 @@
     } finally { saving = false; }
   }
 
-  async function runDevTools() {
-    if (saving) return;
-    saving = true;
-    errorMessage = actionMessage = devResult = '';
+  function enqueue() {
+    if (saving || queuedWrite) return;
+    errorMessage = '';
     try {
-      const request = { method: devMethod, path: devPath, body: devBody };
-      const query = buildElasticsearchDevToolsQuery(devMethod, devPath, devBody);
-      const response = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', selectedResource || '', query);
-      rememberRequest(request);
-      actionMessage = response.summary;
-      devResult = prettyJson(response.content);
-    } catch (e) { errorMessage = '请求失败 · ' + (e?.message || e); }
-    finally { saving = false; }
+      const items = devEditor.requests(devRange.empty);
+      if (queue.length + items.length > maxRequests) throw new Error('请求队列最多容纳 ' + maxRequests + ' 条');
+      queue = [...queue,...items];
+    } catch (e) { errorMessage = e.message; }
+  }
+
+  function runEditor(currentOnly = false) {
+    if (saving || queuedWrite) return;
+    try { runDevTools(devEditor.requests(currentOnly)); }
+    catch (e) { errorMessage = e.message; }
+  }
+
+  async function runDevTools(items) {
+    if (saving || queuedWrite || !items.length) return;
+    errorMessage = actionMessage = '';
+    if (items.some(needsConfirmation)) queuedWrite = items;
+    else await sendRequests(items);
+  }
+
+  async function sendRequests(items) {
+    queuedWrite = null;
+    saving = true;
+    stopRequests = false;
+    if (responses) responses.scrollTop = 0;
+    errorMessage = actionMessage = '';
+    const index = selectedResource || '';
+    try {
+      await runSeries(items, async request => {
+        rememberRequest({method:request.method, path:request.path, body:request.body});
+        const response = await window.wailsBindings.ExecuteNativeDatabaseQuery(sessionId, '', index, request.query);
+        return prettyJson(response.content);
+      }, rows => devResults = rows, () => stopRequests);
+    } finally { saving = false; }
   }
 
   function formatEditor() {
     errorMessage = '';
     try {
-      if (activeTab === 'devtools') devBody = prettyJson(devBody);
-      else queryText = prettyJson(queryText);
+      queryText = prettyJson(queryText);
     } catch (e) { errorMessage = e.message; }
   }
 
@@ -387,7 +460,7 @@
       <DatabaseTypeIcon {databaseType} size={21} />
       <strong class="db-truncate">{dbConfig?.name || workspace.title}</strong>
     </div>
-    {#if clusterOverview}
+    {#if clusterOverview && !overviewError && activeTab !== 'monitor'}
       <div class="db-row db-muted db-compact-hide">
         <span class={'health ' + clusterOverview.health}>{clusterOverview.health}</span>
         <span>{clusterOverview.clusterName}</span>
@@ -398,9 +471,10 @@
     {/if}
     <button class="db-end" disabled={saving || loading} on:click={() => loadResources()}>刷新索引列表</button>
   </header>
-  <nav class="db-tabs" aria-label="Elasticsearch 功能">
+  <nav class="db-tabs" aria-label={workspace.title + '功能'}>
     {#each Object.entries(tabs) as [id, text]}
       <button class:active={activeTab === id} aria-pressed={activeTab === id} on:click={() => {
+        if (id === 'devtools' && !devTouched && !devText) devText = 'GET /_cluster/health';
         activeTab = id;
         errorMessage = actionMessage = '';
       }}>{text}</button>
@@ -415,41 +489,104 @@
     </div>
   {/if}
 
-  {#if activeTab === 'monitor'}
-    <ElasticsearchMonitor {sessionId} overview={clusterOverview} {overviewError} {refreshOverview} {resources} disabled={saving || loading}
+  {#if monitorMounted}
+    <ElasticsearchMonitor {sessionId} active={activeTab === 'monitor'} {overviewError} {refreshOverview} {resources} disabled={saving || loading}
       onIndex={name => {
         if (saving || loading) return;
         selectResource(name);
         activeTab = 'index';
       }} />
+  {/if}
+
+  {#if activeTab === 'aliases' || activeTab === 'pools'}
+    {#key activeTab}
+      <ServiceMetrics {sessionId} kind={activeTab} onSelect={name => {
+        if (saving || loading) return;
+        selectResource(name);
+        activeTab = 'index';
+      }}/>
+    {/key}
+  {:else if activeTab === 'monitor'}
+    <!-- 监控面板独立挂载，切换时保留采样和筛选条件。 -->
   {:else if activeTab === 'devtools'}
-    <main class="db-main">
-      <div class="db-stack">
-        <div class="db-row">
-          {#if history.length}
-            <select class="history" aria-label="本次会话历史" on:change={restoreRequest}>
-              <option value="">请求历史</option>
-              {#each history as item, i}<option value={i}>{i + 1} · {item.method} {item.path}</option>{/each}
-            </select>
+    <main class="console">
+      <div class="db-row commands">
+        <button class="db-primary" disabled={saving || !devText.trim()} title="Ctrl / ⌘ + Enter" on:click={() => runEditor()}>
+          {devRange.empty ? '运行全部' : '运行选区'}
+        </button>
+        <button disabled={saving} title="Ctrl / ⌘ + Shift + Enter" on:click={() => runEditor(true)}>运行当前请求</button>
+        <button disabled={!devText.trim()} title="Ctrl / ⌘ + Shift + F" on:click={() => devEditor.format()}>格式化</button>
+        <button on:click={() => devEditor.complete()}>补全</button>
+        <button title="选中多条或将光标所在请求加入队列" on:click={enqueue} disabled={saving || queue.length >= maxRequests}>加入队列</button>
+        {#if history.length}
+          <select class="history" aria-label="本次会话历史" disabled={saving} on:change={restoreRequest}>
+            <option value="" disabled selected>请求历史</option>
+            {#each history as item, i}<option value={i}>{i + 1} · {item.method} {item.path}</option>{/each}
+          </select>
+        {/if}
+        {#if saving && devResults.length > 1}
+          <button class="db-danger db-end" disabled={stopRequests} on:click={() => stopRequests = true}>停止后续请求</button>
+        {:else if devResults.length}
+          <button class="db-link db-end" disabled={saving} on:click={() => devResults = []}>清空结果</button>
+        {/if}
+      </div>
+      <div class="panes">
+        <section class="draft" aria-label="请求">
+          <div class="db-row caption">
+            <b>请求 · {blocks.length}</b>
+            <span class="db-muted db-truncate">{devRange.empty
+              ? current ? '第 ' + current.line + ' 行 · ' + current.method + ' ' + current.path : '光标未落在请求内'
+              : '选区涉及 ' + selectedCount + ' 条请求'}</span>
+          </div>
+          <ElasticsearchRequestEditor bind:this={devEditor} bind:value={devText} bind:range={devRange}
+            {sessionId} {resources} {fields} {selectedResource} run={runEditor}
+            report={message => { errorMessage = message; actionMessage = ''; devTouched = true; }} />
+          <div class="hint db-muted">
+            {current?.path ? esHint(current.method,current.path) : '方法和路径写在一行，下一行可接 JSON 请求体'}
+          </div>
+          {#if queue.length}
+            <div class="queue">
+              <div class="db-row">
+                <b>请求队列 · {queue.length}</b>
+                <button class="db-end" disabled={saving} on:click={() => queue = []}>清空队列</button>
+                <button class="db-primary" disabled={saving} on:click={() => runDevTools(queue)}>按顺序执行</button>
+              </div>
+              {#each queue as request,i}
+                <div class="db-row">
+                  <code class="db-grow db-truncate" title={request.title}>{i + 1} · {request.title}</code>
+                  <button disabled={saving} on:click={() => fillRequest(request)}>填入</button>
+                  <button disabled={saving} on:click={() => queue = queue.filter((_,j) => j !== i)}>移除</button>
+                </div>
+              {/each}
+            </div>
           {/if}
-          <select aria-label="HTTP 方法" bind:value={devMethod}><option>GET</option><option>POST</option><option>PUT</option><option>HEAD</option></select>
-          <input class="db-grow" bind:value={devPath} aria-label="请求路径" placeholder="/index/_search" />
-          <button class="db-primary" on:click={runDevTools} disabled={saving || !devPath}>{saving ? '执行中…' : '发送请求'}</button>
-        </div>
-        <div class="db-row">
-          {#each ['/_cluster/health','/_cat/indices?format=json','/_index_template', ...(selectedResource ? ['/' + selectedResource + '/_mapping'] : [])] as path}
-            <button class="db-link" on:click={() => { devMethod = 'GET'; devPath = path; devBody = ''; }}>{path}</button>
-          {/each}
-        </div>
-        <div class="db-row"><strong>请求体</strong><span class="db-muted">JSON · 可选</span><button class="db-link db-end" disabled={!devBody} on:click={formatEditor}>格式化</button></div>
-        <JsonEditor bind:value={devBody} label="请求体" run={runDevTools} />
-        <strong>响应</strong>
-        {#if devResult}<pre>{devResult}</pre>{:else}<span class="db-muted">在编辑器中按 ⌘ / Ctrl + Enter 发送请求</span>{/if}
+        </section>
+        <section class="responses" aria-label="执行结果" bind:this={responses}>
+          {#if devResults.length}
+            <OperationResults rows={devResults} restore={fillRequest} busy={saving} />
+          {:else}
+            <div class="examples">
+              <b>执行结果</b>
+              <p class="db-muted">运行后，每条请求的响应和耗时会单独显示。</p>
+              <b>常用请求</b>
+              {#each ['/_cluster/health','/_cat/indices?format=json','/_index_template', ...(selectedResource ? ['/' + selectedResource + '/_mapping','/' + selectedResource + '/_stats'] : [])] as path}
+                <button class="db-link" title="填入编辑器" on:click={() => fillRequest({method:'GET',path})}>
+                  <code>GET</code><span class="db-truncate">{path}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      </div>
+      <div class="db-row shortcuts db-muted">
+        <span>⌘ / Ctrl + Enter 运行选区或全部</span>
+        <span>加 Shift 运行当前请求</span>
+        <span>Tab 接受补全</span>
       </div>
     </main>
   {:else if activeTab !== 'templates'}
     <div class="db-split">
-      <ResourceBrowser items={resources} selected={selectedResource} {loading} label="索引" disabled={saving || loading} onSelect={selectResource}>
+      <ResourceBrowser layoutKey="esIndices" items={resources} selected={selectedResource} {loading} label="索引" disabled={saving || loading} onSelect={selectResource}>
         <button class="db-link" disabled={saving} on:click={() => { formError = ''; showCreateIndex = true; }}>新建索引</button>
       </ResourceBrowser>
       <main class="db-main">
@@ -491,16 +628,32 @@
                 </div>
               {/if}
               <strong>字段映射 · Mapping</strong>
-              <pre>{JSON.stringify(indexMetadata.mapping, null, 2)}</pre>
+              <pre>{stringify(indexMetadata.mapping, null, 2)}</pre>
             {/if}
           </section>
         {:else}
           <div class="db-stack">
             <div class="db-row">
               <strong class="db-grow">{selectedResource}</strong>
-              {#if details}<span class="db-muted">{details.summary}</span>{/if}
+              {#if details?.summary}<span class="db-muted">{details.summary}</span>{/if}
               <button disabled={saving} on:click={() => openDocument()}>写入文档</button>
             </div>
+            <form class="db-row quick-search" on:submit|preventDefault={() => {
+              if (!saving && !loading) {
+                if (queryText === defaultQuery) showDSL = false;
+                raw = false;
+                runElasticsearchQuery(0);
+              }
+            }}>
+              <select aria-label="索引搜索方式" value={view.byId ? 'id' : 'text'} disabled={saving} on:change={e => { view.byId = e.currentTarget.value === 'id'; startFrom = 0; }}>
+                <option value="text">全文检索</option>
+                <option value="id">文档 ID</option>
+              </select>
+              <input type="search" class="db-grow" aria-label="索引搜索内容" value={view.search || ''} disabled={saving}
+                placeholder={view.byId ? '输入完整文档 ID' : '搜索当前索引，与下方筛选和 DSL 一起生效'}
+                on:input={e => { view.search = e.currentTarget.value; startFrom = 0; }} />
+              <button type="submit" class="db-primary" disabled={saving || loading}>搜索索引</button>
+            </form>
             {#if metadataError}<div class="db-note caution">字段选项暂不可用 · {metadataError}</div>{/if}
             {#key selectedResource}
               <ElasticsearchDiscoverTools {fields} {draft} {storageKey} disabled={saving || loading}
@@ -522,7 +675,7 @@
               <button class="db-primary" disabled={saving} on:click={() => runElasticsearchQuery()}>{saving ? '执行中…' : '执行查询'}</button>
             </div>
             <div hidden={!showDSL}>
-              <JsonEditor bind:value={queryText} label="查询 DSL" height="148px" run={() => runElasticsearchQuery()} />
+              <JsonEditor layoutKey="esDSL" bind:value={queryText} label="查询 DSL" height="148px" run={() => runElasticsearchQuery()} />
             </div>
             {#if result}
               {#if outdated}<div class="db-note">条件已修改，当前仍显示上次结果。请重新执行查询。</div>{/if}
@@ -547,6 +700,11 @@
                 <details><summary>实际查询请求 · POST /{selectedResource}/_search</summary><pre>{lastQuery}</pre></details>
                 <pre>{stringify(result.raw ?? result, null, 2)}</pre>
               {:else}
+                <div class="db-row page-tools">
+                  <input class="db-grow" type="search" placeholder="在本页查找 ID、字段或内容" aria-label="搜索本页文档" bind:value={pageSearch} />
+                  <span class="db-muted">本页 {visibleHits.length} / {queryHits.length}</span>
+                  <CopyValue label="复制可见结果 · JSONL" disabled={!visibleHits.length} text={() => visibleHits.map(hit => stringify(hit.raw)).join('\n')} />
+                </div>
                 <div class="results" style:--columns={view.columns.length}>
                   {#if view.columns.length}
                     <div class="columns heading">
@@ -554,8 +712,12 @@
                       {#each view.columns as name}<span class="db-truncate" title={name}>{name}</span>{/each}
                     </div>
                   {/if}
-                  {#each queryHits as hit}
-                    <details>
+                  {#each visibleHits as hit (hit)}
+                    <details on:toggle={event => {
+                      if (event.currentTarget.open) expanded.add(hit);
+                      else expanded.delete(hit);
+                      expanded = expanded;
+                    }}>
                       <summary class:columns={view.columns.length}>
                         <code class="db-truncate" title={hit.id}>{hit.id}</code>
                         {#if view.columns.length}
@@ -567,7 +729,10 @@
                           <span class="db-muted">{stringify(hit.document).slice(0, 150)}</span>
                         {/if}
                       </summary>
-                      <pre>{stringify(hit.document, null, 2)}</pre>
+                      {#if expanded.has(hit)}
+                        <DocumentFields {hit} {fields} disabled={saving || outdated}
+                          onFilter={item => changeView({ ...view, filters: [...view.filters, item] }, true)} />
+                      {/if}
                       <div class="db-row">
                         <button class="db-link" disabled={saving} on:click={() => openDocument(hit)}>编辑</button>
                         <button class="db-danger" disabled={saving || !hit.id} on:click={() => {
@@ -576,7 +741,7 @@
                         }}>删除</button>
                       </div>
                     </details>
-                  {:else}<div class="db-empty">没有命中文档，可查看原始响应或调整查询。</div>{/each}
+                  {:else}<div class="db-empty">{pageSearch ? '本页没有匹配的文档，请调整搜索词。' : '没有命中文档，可查看原始响应或调整查询。'}</div>{/each}
                 </div>
               {/if}
             {:else}
@@ -602,11 +767,11 @@
       {#if formError}<div class="db-note" role="alert">{formError}</div>{/if}
       {#if showCreateIndex}
         <label>索引名<input bind:value={newIndexName} /></label>
-        <JsonEditor label="索引设置" bind:value={newIndexBody} height="280px" />
+        <JsonEditor layoutKey="esIndexSettings" label="索引设置" bind:value={newIndexBody} height="280px" />
         <button class="db-primary db-end" disabled={saving || !newIndexName.trim()} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_CREATE_INDEX)}>创建索引</button>
       {:else}
         <label>文档 ID<input bind:value={esDocumentId} placeholder="留空自动生成" /></label>
-        <JsonEditor label="文档内容" bind:value={esDocumentBody} height="300px" />
+        <JsonEditor layoutKey="esDocument" label="文档内容" bind:value={esDocumentBody} height="300px" />
         <div class="db-row">
           <button class="db-end" disabled={saving || !esDocumentId.trim()} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_UPDATE)}>部分更新</button>
           <button class="db-primary" disabled={saving} on:click={() => saveForm(NATIVE_DB_OPERATIONS.ES_INDEX)}>{esDocumentId.trim() ? '覆盖写入' : '写入文档'}</button>
@@ -616,7 +781,41 @@
   </Dialog>
 {/if}
 
+{#if queuedWrite}
+  <ConfirmDialog isOpen title="确认发送请求" type="warning"
+    message={`将按顺序执行 ${queuedWrite.length} 条请求，其中以下请求可能修改集群数据。单条失败后仍会继续。`}
+    confirmText="确认发送" onConfirm={() => sendRequests(queuedWrite)} onCancel={() => queuedWrite = null}>
+    <pre class="writes">{queuedWrite.filter(needsConfirmation).map(r=>r.title).join('\n')}</pre>
+  </ConfirmDialog>
+{/if}
+
 <style>
+  .console,.draft { display:flex; flex-direction:column; min-height:0; min-width:0; }
+  .console { flex:1; overflow:auto; }
+  .commands,.shortcuts { padding:10px 14px; flex:none; }
+  .commands,.caption { border-bottom:1px solid var(--line); }
+  .panes { flex:1; display:grid; grid-template-columns:minmax(0,1.05fr) minmax(0,1fr); grid-template-rows:minmax(0,1fr); min-height:300px; }
+  .draft { border-right:1px solid var(--line); overflow:auto; }
+  .caption { padding:9px 14px; flex-wrap:nowrap; background:var(--bg-tertiary); font-size:12px; }
+  .caption b { flex:none; }
+  .hint,.shortcuts,.queue { border-top:1px solid var(--line); }
+  .hint,.shortcuts { padding:7px 14px; }
+  .shortcuts { column-gap:20px; }
+  .responses { min-width:0; overflow:auto; padding:10px 14px; }
+  .examples { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; }
+  .examples p { margin:3px 0 20px; }
+  .examples button { display:flex; align-items:center; gap:12px; font-family:var(--mono); }
+  .examples code { font-weight:700; color:var(--ops-blue); }
+  .examples span { color:var(--ink); font:12px var(--mono); }
+  .queue { max-height:38%; overflow:auto; padding:8px 12px; flex:none; }
+  .queue .db-row { flex-wrap:nowrap; padding:3px 0; }
+  .writes { white-space:pre-wrap; overflow-wrap:anywhere; max-height:200px; overflow:auto; font-size:12px; }
+  @container db (max-width: 820px) {
+    .panes { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(270px,1fr) auto; min-height:auto; flex:none; }
+    .draft { height:clamp(300px,45vh,540px); border:0; border-bottom:1px solid var(--line); }
+    .commands { padding:8px 10px; }
+    .responses { overflow:visible; padding:10px; }
+  }
   .templates { display: flex; flex: 1; min-height: 0; flex-direction: column; }
   .health { font: 12px var(--mono); }
   .health::before { content: ''; display: inline-block; border-radius: 50%; width: 7px; height: 7px; background: currentColor; margin-right: 6px; }
@@ -628,7 +827,11 @@
   .page-start { width: 68px; }
   .fields { max-height: 280px; overflow: auto; }
   .fields th { position: sticky; top: 0; }
+  .quick-search { padding:8px; background:var(--bg-tertiary); border-radius:6px; }
+  .page-tools { background:var(--bg-tertiary); padding:8px; border-radius:6px; }
   .results { overflow-x: auto; }
+  .results details[open] { border-left:2px solid var(--accent-primary); padding-left:8px; }
+  .results details[open] > summary { background:var(--accent-subtle); }
   .results .columns { display: grid; grid-template-columns: 135px repeat(var(--columns), minmax(145px, 1fr)); gap: 12px;
     min-width: calc(155px + var(--columns) * 157px); padding: 9px 10px; font-size: 12px; }
   .columns::-webkit-details-marker { display: none; }

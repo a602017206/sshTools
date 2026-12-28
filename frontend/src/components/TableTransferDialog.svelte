@@ -2,10 +2,15 @@
   import { onMount } from 'svelte';
   import { scriptDialects, preferredScriptDialect, createInsertScript, previewInsert } from '../lib/tableScript.js';
   import Dialog from './ui/Dialog.svelte';
+  import TableFieldSelect from './TableFieldSelect.svelte';
+  import { matchesTableField } from '../lib/tableQueryBuilder.js';
   import { assetsStore } from '../stores.js';
   import { databaseSidebarCategories } from '../lib/databaseObjectTree.js';
   import { databaseHasSchemas, initialDatabaseName, initialSchemaName, sqlDialect } from '../lib/jdbcProducts.js';
-  import { maxRows, productOf, canTransferTo, transferScope, loadTransferTable, autoMapping, selectColumns, compareRows, selectedChanges, keyColumn, binaryColumn } from '../lib/tableTransfer.js';
+  import {
+    maxRows, productOf, canTransferTo, transferScope, loadTransferTable, mappingSourceMetadata, loadSourceMetadata,
+    autoMapping, selectColumns, compareRows, selectedChanges, keyColumn, binaryColumn
+  } from '../lib/tableTransfer.js';
 
   export let task;
   export let onClose;
@@ -29,6 +34,10 @@
   let data;
   let fields = [];
   let mapping = [];
+  let sourceMetadata = {};
+  let targetSearch = '';
+  $: mappingRows = fields.map((field, index) => ({ field, index }))
+    .filter(({ field }) => matchesTableField(field.name, field.description, targetSearch));
   let plan;
   let target;
   let format = 'csv';
@@ -130,6 +139,9 @@
         const meta = await api.GetTableSchemaInSchema(target.sessionId, target.database, target.schema, target.table);
         fields = meta.columns || [];
         if (!fields.length) throw new Error('无法读取目标字段，请检查权限');
+        sourceMetadata = syncing ? await loadSourceMetadata(api, scope, data.columns)
+          : mappingSourceMetadata(data.columns, fields);
+        targetSearch = '';
         mapping = autoMapping(data.columns, fields);
         strategy = syncing ? 'insert' : 'append';
       }
@@ -254,22 +266,29 @@
               {#if !syncing}<option value="append">追加全部 · 不比对</option>{/if}
               <option value="insert">仅新增缺失行</option><option value="merge">新增并更新</option><option value="update">仅更新已有行</option>
             </select></label>
-            <button type="button" on:click={() => mapping = autoMapping(data.columns, fields)}>按名称匹配</button>
+            <button type="button" title="重新匹配全部目标字段" on:click={() => mapping = autoMapping(data.columns, fields)}>按名称匹配</button>
             <span>已映射 {mapping.filter(i => i >= 0).length} / {fields.length} 列</span>
+            {#if targetSearch.trim()}<span>显示 {mappingRows.length} 列，预览包含全部映射</span>{/if}
+            <input class="target-search" type="search" placeholder="搜索目标字段名或说明" aria-label="搜索目标字段名或说明" bind:value={targetSearch} />
           </div>
           <div class="scroll"><table>
             <thead><tr><th>来源字段</th><th>首行样例</th><th></th><th>目标字段</th><th>类型</th></tr></thead>
-            <tbody>{#each fields as field, i}
+            <tbody>{#each mappingRows as { field, index: i } (i)}
               <tr class:muted={mapping[i] < 0}>
-                <td><select aria-label={'映射到 ' + field.name} bind:value={mapping[i]} disabled={binaryColumn(field.type)}>
-                  <option value={-1}>跳过此列</option>
-                  {#each data.columns as name, index}<option value={index}>{name}</option>{/each}
-                </select></td>
+                <td class="source-field">
+                  <TableFieldSelect label={'映射到 ' + field.name} columns={data.columns} metadata={sourceMetadata}
+                    value={data.columns[mapping[i]] ?? null} allowSkip disabled={binaryColumn(field.type)}
+                    onSelect={name => mapping[i] = name === null ? -1 : data.columns.indexOf(name)} />
+                </td>
                 <td>{mapping[i] >= 0 ? hint(data.rows[0][mapping[i]]) : '—'}</td>
                 <td class="arrow">→</td>
-                <td><strong>{field.name}</strong> {#if keyColumn(field)}<b>主键</b>{:else if !field.nullable && !field.has_default} *{/if}</td>
+                <td><strong>{field.name}</strong> {#if keyColumn(field)}<b>主键</b>{:else if !field.nullable && !field.has_default} *{/if}
+                  {#if field.description}<small title={field.description}>{field.description}</small>{/if}
+                </td>
                 <td>{field.type}{binaryColumn(field.type) ? ' · 不支持二进制' : ''}</td>
               </tr>
+            {:else}
+              <tr><td colspan="5" class="muted">没有匹配的目标字段</td></tr>
             {/each}</tbody>
           </table></div>
           <p>{strategy === 'append' ? '追加模式将尝试插入每行。自增主键可跳过，主键冲突会中止写入。' : '按目标主键比对，字段值按文本精确比较。不会删除任何行。'}</p>
@@ -348,7 +367,10 @@
   button, select, .settings input { padding: 6px 10px; border-radius: 5px; font: inherit; color: inherit; background: var(--bg-primary); border: 1px solid var(--border-primary); cursor: pointer; }
   .settings input { cursor: text; }
   select { min-width: 0; max-width: 100%; }
-  td select { width: 100%; }
+  .source-field { min-width: 190px; width: 30%; }
+  td small { display: block; color: var(--text-secondary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .target-search { margin-left: auto; width: min(220px, 100%); padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--border-primary); border-radius: 5px; background: var(--bg-primary); }
+  .target-search:focus { outline: 1px solid var(--accent-hover); }
   input, input[type=checkbox] { accent-color: var(--accent-hover); }
   button:disabled { opacity: .5; cursor: not-allowed; }
   footer { justify-content: flex-end; border-top: 1px solid var(--border-primary); margin-top: 18px; padding-top: 14px; }

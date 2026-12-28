@@ -5,6 +5,8 @@
   "private": true,
   "scripts": {
     "dev": "vite",
+    "test": "node --test test/*.test.js",
+    "test:e2e": "node --test e2e/workbench.test.js",
     "build": "vite build && node ../scripts/stage-jdbc-agent.mjs",
     "preview": "vite preview"
   },
@@ -37,6 +39,7 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^3.1.2",
     "autoprefixer": "^10.4.20",
+    "playwright-core": "1.62.1",
     "postcss": "^8.4.49",
     "svelte-preprocess": "^5.1.4",
     "tailwind-merge": "^2.6.0",

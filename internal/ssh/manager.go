@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	cryptossh "golang.org/x/crypto/ssh"
 )
 
 // SessionManager manages multiple SSH sessions
@@ -148,6 +150,7 @@ func (sm *SessionManager) StartShell(sessionID string, cols, rows int, onOutput 
 
 	managed.Running = true
 
+	go managed.keepAlive()
 	// Start reading output
 	go func() {
 		buf := make([]byte, 1024)
@@ -157,7 +160,17 @@ func (sm *SessionManager) StartShell(sessionID string, cols, rows int, onOutput 
 				return
 			default:
 				n, err := managed.Session.Read(buf)
+				if n > 0 && onOutput != nil {
+					onOutput(buf[:n])
+				}
 				if err != nil {
+					if err == io.EOF {
+						// 正常退出会带 exit-status。传输中断时，读取端也可能只看到 EOF。
+						var status *cryptossh.ExitError
+						if waitErr := managed.Session.Wait(); waitErr != nil && !errors.As(waitErr, &status) {
+							err = waitErr
+						}
+					}
 					if err != io.EOF {
 						fmt.Printf("Read error: %v\n", err)
 					}
@@ -170,13 +183,51 @@ func (sm *SessionManager) StartShell(sessionID string, cols, rows int, onOutput 
 					}
 					return
 				}
-				if n > 0 && onOutput != nil {
-					onOutput(buf[:n])
-				}
 			}
 		}
 	}()
 
+	return nil
+}
+
+// 弱网下给一次请求留出 30 秒。超时关闭传输，由输出读取端统一发送断线事件。
+func (m *ManagedSession) keepAlive() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopChan:
+			return
+		case <-ticker.C:
+			timeout := time.AfterFunc(30*time.Second, func() { m.Client.Close() })
+			_, _, err := m.Client.client.SendRequest("keepalive@openssh.com", true, nil)
+			timeout.Stop()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// SetupCWDTracking 等待登录 Shell 就绪。关闭后不再向相同 ID 的新会话发送初始化命令。
+func (m *ManagedSession) SetupCWDTracking() error {
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-m.stopChan:
+		return nil
+	case <-timer.C:
+	}
+	promptCmd := `export PROMPT_COMMAND='echo -ne "\033]0;CWD:$(pwd)\007"'` + "\n"
+	_, err := m.Session.Write([]byte(promptCmd))
+	if err != nil {
+		select {
+		case <-m.stopChan:
+			return nil
+		default:
+			return err
+		}
+	}
 	return nil
 }
 
@@ -735,7 +786,7 @@ func (sm *SessionManager) GetOrCreateSFTPClient(sessionID string) (*SFTPClient, 
 		_ = sftpClient.Close()
 		return existing, nil
 	}
-	if _, exists := sm.sessions[sessionID]; !exists {
+	if sm.sessions[sessionID] != managed {
 		_ = sftpClient.Close()
 		return nil, fmt.Errorf("session not found: %s", sessionID)
 	}

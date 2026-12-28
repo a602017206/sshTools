@@ -37,9 +37,9 @@ export function databaseSidebarCategories(databaseType) {
       { id: 'views', label: '视图', icon: '◉', types: ['VIEW'] }
     ];
   }
-  if (isAnalyticalDatabase(databaseType) || isFileDatabase(databaseType) || ['tidb', 'cockroachdb'].includes(databaseType)) {
+  if (isAnalyticalDatabase(databaseType) || isFileDatabase(databaseType) || ['tidb', 'cockroachdb', 'h2'].includes(databaseType)) {
     return [
-      { id: 'tables', label: '表', icon: '▦', types: databaseType === 'duckdb' ? ['TABLE', 'BASE TABLE'] : ['TABLE'] },
+      { id: 'tables', label: '表', icon: '▦', types: ['h2', 'duckdb'].includes(databaseType) ? ['TABLE', 'BASE TABLE'] : ['TABLE'] },
       { id: 'views', label: '视图', icon: '◉', types: ['VIEW'] }
     ];
   }

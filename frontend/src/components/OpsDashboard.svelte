@@ -232,7 +232,7 @@
         <div class="wall-grid">
           {#each group.cards as card}
             <article class="asset-card">
-            <button type="button" class="asset-main" on:click={() => onConnect(card.asset)} title={`连接 ${card.name}`}>
+            <button type="button" class="asset-main" on:click={() => onConnect(card.asset, card.sessionId)} title={`连接 ${card.name}`}>
               <span class="asset-card-top">
                 <span class="status-dot state-{card.state}"></span>
                 <strong class="asset-name">{card.name}</strong>
@@ -241,7 +241,9 @@
               <span class="asset-meta">{card.host || '未配置主机'}{card.port ? `:${card.port}` : ''} · {card.username || '默认用户'}</span>
               <span class="asset-tags">
                 <span class="asset-badge">{card.type === 'database' ? (card.dbType || '数据库').toUpperCase() : 'SSH'}</span>
-                {#if card.latencyMs !== null && card.latencyMs !== undefined}
+                {#if card.viaJump}
+                  <span class="asset-latency">经跳板机 · 仅显示会话状态</span>
+                {:else if card.latencyMs !== null && card.latencyMs !== undefined}
                   <span class="asset-latency">{card.latencyMs} ms</span>
                 {:else if card.state === 'offline'}
                   <span class="asset-error">不可达</span>
@@ -278,12 +280,14 @@
               </span>
               <button type="button" class="asset-toggle danger" on:click={() => persistWallPrefs(card, false, card.wallMetrics)}>移出看板</button>
             {/if}
+            {#if !card.viaJump}
             <button
               type="button"
               class="asset-toggle"
               on:click={() => toggleProbe(card)}
               title={card.probeExcluded ? '该资产已关闭探活，点击恢复' : '不再对该资产探活（连接本身不受影响）'}
             >{card.probeExcluded ? '开启探活' : '关闭探活'}</button>
+            {/if}
             </article>
           {/each}
         </div>

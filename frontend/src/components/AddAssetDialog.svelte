@@ -1,4 +1,5 @@
 <script>
+  import { jumpPath, jumpOptionsFor } from '../lib/sshRoute.js';
   import DatabaseTypePicker from './DatabaseTypePicker.svelte';
   import { jdbcProducts, jdbcProduct, jdbcDriverId, isFileDatabase } from '../lib/jdbcProducts.js';
   import Dialog from './ui/Dialog.svelte';
@@ -42,6 +43,12 @@
   let tunnelServerId = '';
   let tunnelError = '';
   let sshConnections = [];
+  let jumpId = '';
+  let jumpSecrets = {};
+  let autoReconnect = false;
+  $: jumpOptions = jumpOptionsFor(sshConnections, editingAsset?.id);
+  $: jumpSteps = selectedJump ? jumpPath(sshConnections, selectedJump.id) : [];
+  $: selectedJump = jumpOptions.find(c => c.id === jumpId);
   let sshConnectionsLoaded = false;
   const dockerTransportOptions = [
     { value: 'local', label: '本机', help: '连接本机 Docker（默认 socket）' },
@@ -100,9 +107,12 @@
     { value: 'kingbase', label: '人大金仓 Kingbase', port: '54321' },
     { value: 'opengauss', label: 'openGauss', port: '5432' },
     ...jdbcProducts,
-    { value: 'redis', label: 'Redis / KeyDB', port: '6379' },
+    { value: 'redis', label: 'Redis', port: '6379' },
+    { value: 'keydb', label: 'KeyDB', port: '6379' },
+    { value: 'valkey', label: 'Valkey', port: '6379' },
     { value: 'mongodb', label: 'MongoDB', port: '27017' },
-    { value: 'elasticsearch', label: 'Elasticsearch / OpenSearch', port: '9200' },
+    { value: 'elasticsearch', label: 'Elasticsearch', port: '9200' },
+    { value: 'opensearch', label: 'OpenSearch', port: '9200' },
     { value: 'memcached', label: 'Memcached', port: '11211' },
     { value: 'cassandra', label: 'Cassandra / ScyllaDB', port: '9042' },
     { value: 'couchbase', label: 'Couchbase', port: '8091' },
@@ -140,21 +150,24 @@
   $: availableGroups = formData.group && !filteredGroups.includes(formData.group)
     ? [...filteredGroups, formData.group]
     : filteredGroups;
+  $: isH2 = assetType === 'database' && formData.dbType === 'h2';
+  $: embeddedH2 = isH2 && /^(?:jdbc:h2:)?(?:mem|file):/.test(formData.database.trim());
+  $: isMongo = assetType === 'database' && formData.dbType === 'mongodb';
   $: localDatabase = assetType === 'database' && isFileDatabase(formData.dbType);
   $: isNativeDatabase = assetType === 'database' && isNativeDatabaseType(formData.dbType);
   $: supportsAuthNone = assetType === 'database' && databaseTypeSupportsAuthNone(formData.dbType);
   $: allowBlankPassword = assetType === 'database' && !!product && !localDatabase;
   $: requiresDatabaseUsername = !localDatabase && (authType !== 'none' || allowBlankPassword) && (!isNativeDatabase || databaseTypeRequiresUsername(formData.dbType));
-  $: requiresDatabasePassword = !localDatabase && authType !== 'none' && (
+  $: requiresDatabasePassword = !localDatabase && authType === 'password' && (
     assetType !== 'database' || databaseTypeRequiresPassword(formData.dbType)
   );
   $: showDatabasePasswordFields = authType === 'password' && !localDatabase && assetType !== 'tunnel';
   $: isDocker = assetType === 'docker';
   $: isTunnel = assetType === 'tunnel';
-  $: showHostPortFields = !isTunnel && !localDatabase && (!isDocker || dockerTransport === 'tcp');
+  $: showHostPortFields = !isTunnel && !localDatabase && !embeddedH2 && (!isDocker || dockerTransport === 'tcp');
   $: showDatabaseUsernameFieldForForm = showDatabaseUsernameField && assetType !== 'tunnel';
   $: showDatabaseUsernameField = !localDatabase && (
-    (assetType === 'ssh' && authType === 'password')
+    assetType === 'ssh'
     || (assetType === 'database' && (authType !== 'none' || allowBlankPassword) && (requiresDatabaseUsername || supportsAuthNone))
   );
   $: selectedJDBCDriver = jdbcDrivers.find(driver => driver.id === jdbcDriverId(formData.dbType));
@@ -246,7 +259,22 @@
     }
   }
 
+  $: tunnelServers = sshConnections.filter(conn => conn.id !== editingAsset?.id);
+
+  function validateTunnelForm() {
+    if (!formData.name?.trim()) return '请填写隧道名称';
+    if (!tunnelServerId || !tunnelServers.some(server => server.id === tunnelServerId)) {
+      return '请选择有效的 SSH 服务器，隧道不能关联自身';
+    }
+    return validateTunnelRules(tunnelRules);
+  }
+
   async function handleTestConnection() {
+    if (isTunnel) {
+      tunnelError = validateTunnelForm();
+      testResult = tunnelError ? '' : '配置检查成功，启动时将连接 SSH 服务器';
+      return;
+    }
     if (!window.wailsBindings) {
       testResult = 'Wails 绑定未加载';
       return;
@@ -265,7 +293,10 @@
     } else if (localDatabase && !formData.database.trim()) {
       testResult = '请填写数据库文件路径或 :memory:';
       return;
-    } else if (!localDatabase && !formData.host) {
+    } else if (isH2 && !formData.database.trim()) {
+      testResult = '请填写 H2 数据库名或路径';
+      return;
+    } else if (!localDatabase && !embeddedH2 && !formData.host) {
       testResult = '请填写主机地址';
       return;
     }
@@ -301,17 +332,17 @@
         await window.wailsBindings.TestNativeDatabaseConnection(
           formData.host,
           parseInt(formData.port),
-          formData.username,
-          formData.password,
+          authType === 'none' ? '' : formData.username,
+          authType === 'none' ? '' : formData.password,
           formData.dbType,
-          formData.database
+          isMongo ? formData.mongoAuthSource || 'admin' : formData.database
         );
       } else if (assetType === 'database') {
         const options = jdbcConnectionOptions();
         const testDatabaseConnection = window.wailsBindings.TestDatabaseConnectionWithOptions || window.wailsBindings.TestDatabaseConnection;
         await testDatabaseConnection(
-          localDatabase ? '' : formData.host,
-          localDatabase ? 0 : parseInt(formData.port),
+          localDatabase || embeddedH2 ? '' : formData.host,
+          localDatabase || embeddedH2 ? 0 : parseInt(formData.port),
           localDatabase ? '' : formData.username,
           localDatabase || authType === 'none' ? '' : formData.password,
           formData.dbType,
@@ -320,14 +351,19 @@
         );
       } else {
         const authValue = authType === 'key' ? formData.keyPath : formData.password;
-        await window.wailsBindings.TestConnection(
+        const args = [
           formData.host,
           parseInt(formData.port),
           formData.username,
           authType,
           authValue,
           formData.passphrase || ''
-        );
+        ];
+        if (assetType === 'ssh' && jumpId) {
+          await window.wailsBindings.TestSSHRoute(...args, jumpId, jumpSecrets);
+        } else {
+          await window.wailsBindings.TestConnection(...args);
+        }
       }
       testResult = '✓ 连接成功';
     } catch (error) {
@@ -356,6 +392,10 @@
   }
 
   async function handleSubmit() {
+    if (assetType === 'ssh' && jumpId && !selectedJump) {
+      testResult = '✗ 跳板机不可用，请重新选择';
+      return;
+    }
     if (!window.wailsBindings) {
       alert('Wails 绑定未加载');
       return;
@@ -371,11 +411,18 @@
         alert(dockerError);
         return;
       }
-    } else if (!formData.name || (!localDatabase && !formData.host)) {
+    } else if (isTunnel) {
+      tunnelError = validateTunnelForm();
+      if (tunnelError) return;
+    } else if (!formData.name || (showHostPortFields && !formData.host)) {
       alert('请填写必填字段（连接名称、主机地址）');
       return;
     }
 
+    if (isH2 && !formData.database.trim()) {
+      alert('请填写 H2 数据库名或路径');
+      return;
+    }
     if (localDatabase && !formData.database.trim()) {
       alert('请填写数据库文件路径或 :memory:');
       return;
@@ -401,24 +448,6 @@
       return;
     }
 
-
-    if (assetType === 'tunnel') {
-      if (!formData.name) {
-        alert('请填写隧道名称');
-        return;
-      }
-      if (!tunnelServerId) {
-        alert('请选择 SSH 服务器');
-        return;
-      }
-      const ruleError = validateTunnelRules(tunnelRules);
-      if (ruleError) {
-        tunnelError = ruleError;
-        alert(ruleError);
-        return;
-      }
-    }
-
     savingConnection = true;
 
     try {
@@ -442,10 +471,9 @@
         };
         if (isEdit) {
           await window.wailsBindings.UpdateConnection(tunnelData);
-          onUpdate(tunnelData);
+          await onUpdate(tunnelData);
         } else {
-          await window.wailsBindings.AddConnection(tunnelData);
-          onAdd(tunnelData);
+          await onAdd(tunnelData);
         }
         editingAsset = null;
         isOpen = false;
@@ -455,9 +483,9 @@
       const connectionData = isDocker ? dockerConnectionConfig(connectionId) : {
         id: connectionId,
         name: formData.name,
-        host: localDatabase ? '' : formData.host,
-        port: localDatabase ? 0 : parseInt(formData.port),
-        user: localDatabase ? '' : formData.username,
+        host: localDatabase || embeddedH2 ? '' : formData.host,
+        port: localDatabase || embeddedH2 ? 0 : parseInt(formData.port),
+        user: localDatabase || (isNativeDatabase && authType === 'none') ? '' : formData.username,
         auth_type: authType,
         key_path: authType === 'key' ? formData.keyPath : '',
         tags: [formData.group || '默认分组'],
@@ -466,9 +494,12 @@
           database: assetType === 'database' ? (formData.database || undefined) : undefined,
           db_type: assetType === 'database' ? formData.dbType : undefined,
           driver_profile_id: assetType === 'database' ? (formData.driverProfileID || undefined) : undefined,
+          mongo_auth_source: isMongo ? formData.mongoAuthSource?.trim() || 'admin' : undefined,
           oracle_connection_mode: assetType === 'database' && formData.dbType === 'oracle' ? formData.oracleConnectionMode : undefined,
           sqlserver_instance_name: assetType === 'database' && formData.dbType === 'sqlserver' ? formData.sqlServerInstanceName || undefined : undefined,
           domain: resolveAssetDomain({ type: assetType, metadata: assetType === 'database' ? { db_type: formData.dbType } : {} }),
+          auto_reconnect: assetType === 'ssh' && autoReconnect ? 'true' : undefined,
+          jump_connection_id: assetType === 'ssh' ? jumpId || undefined : undefined,
           encoding: assetType === 'ssh' ? normalizeTerminalCharset(formData.encoding) : undefined
         }
       };
@@ -507,6 +538,9 @@
   }
 
   function resetForm() {
+    jumpId = '';
+    jumpSecrets = {};
+    autoReconnect = false;
     assetType = 'ssh';
     authType = 'password';
     dockerTransport = 'local';
@@ -525,8 +559,12 @@
     jdbcDriversLoaded = false;
     editingAssetLoaded = false; // Reset the loaded flag
     resetEditingAssetId = null;
-    applyPreferredDomainDefaults();
-    applyOpenDefaults();
+    // 编辑时由 GetConnection 回填类型，不能在响应式更新末尾先写入侧栏的默认类型。
+    // 否则回填相同类型时不会触发服务器列表加载和主机字段显隐。
+    if (!editingAsset) {
+      applyPreferredDomainDefaults();
+      applyOpenDefaults();
+    }
     formData = applyPreferredGroupToFormData(formData, preferredGroup);
     groupSearchTerm = formData.group || '';
   }
@@ -563,6 +601,9 @@
   function applyCloningAsset() {
     if (!cloningAsset) return;
     formData = { ...createBlankConnectionFormData(), ...cloningAsset, id: '', passphrase: '' };
+    jumpId = cloningAsset.metadata?.jump_connection_id || '';
+    jumpSecrets = {};
+    autoReconnect = cloningAsset.metadata?.auto_reconnect === 'true';
     assetType = cloningAsset.type || 'ssh';
     authType = cloningAsset.authType || 'password';
     if (assetType === 'docker') {
@@ -616,7 +657,7 @@
   async function selectDatabaseFile() {
     try {
       const path = await window.wailsBindings.SelectDatabaseFile();
-      if (path) formData.database = path;
+      if (path) formData.database = isH2 ? 'file:' + path.replace(/\.mv\.db$/, '') : path;
       testResult = '';
     } catch (error) {
       testResult = error?.message || String(error);
@@ -626,7 +667,12 @@
   function selectDatabaseType(databaseType) {
     browsingTypes = false;
     if (databaseType === formData.dbType) return;
-    if (isFileDatabase(databaseType) || isFileDatabase(formData.dbType)) formData.database = '';
+    if (isFileDatabase(databaseType) || isFileDatabase(formData.dbType) || ['h2','mongodb'].includes(databaseType) || isH2 || isMongo) formData.database = '';
+    if (isH2 || isMongo || databaseType === 'h2' || databaseType === 'mongodb') {
+      formData.username = databaseType === 'h2' ? 'sa' : '';
+      formData.password = '';
+      formData.savePassword = false;
+    }
     if (isFileDatabase(databaseType)) {
       formData.username = '';
       formData.password = '';
@@ -638,7 +684,12 @@
       ? ''
       : (driver?.profiles?.find(profile => profile.version === driver.recommendedVersion)?.id || driver?.profiles?.[0]?.id || '');
     formData.port = getDefaultPortFor('database', databaseType);
-    if (databaseTypeSupportsAuthNone(databaseType)) {
+    if (databaseType === 'mongodb') formData.mongoAuthSource = 'admin';
+    if (databaseType === 'h2') {
+      authType = 'none';
+    } else if (databaseType === 'redis' || databaseType === 'elasticsearch') {
+      authType = 'password';
+    } else if (databaseTypeSupportsAuthNone(databaseType)) {
       if (!editingAsset) {
         authType = 'none';
       } else if (authType !== 'none' && authType !== 'password') {
@@ -660,6 +711,8 @@
   } else if (assetType === 'tunnel') {
     // 隧道复用所选 SSH 服务器的认证信息，自身不需要密码
     authType = 'none';
+  } else if (assetType === 'database' && formData.dbType === 'memcached') {
+    authType = 'none';
   } else if (supportsAuthNone || allowBlankPassword) {
     if (authType !== 'none' && authType !== 'password') {
       authType = 'none';
@@ -671,7 +724,8 @@
 
   // Load connection data when editing
   function applyTunnelAsset(asset) {
-    tunnelServerId = asset?.metadata?.server_connection_id || '';
+    const serverId = asset?.metadata?.server_connection_id;
+    tunnelServerId = serverId && serverId !== asset.id ? serverId : '';
     tunnelRules = tunnelRulesFromAsset(asset);
     if (tunnelRules.length === 0) tunnelRules = [newTunnelRule('local')];
     tunnelError = '';
@@ -698,10 +752,15 @@
           dbType: conn.metadata?.db_type || 'mysql',
 		  driverProfileID: conn.metadata?.driver_profile_id || '',
           database: conn.metadata?.database || '',
+          mongoAuthSource: conn.metadata?.mongo_auth_source || 'admin',
           oracleConnectionMode: conn.metadata?.oracle_connection_mode === 'sid' ? 'sid' : 'service',
           sqlServerInstanceName: conn.metadata?.sqlserver_instance_name || '',
           encoding: conn.metadata?.encoding || 'utf-8',
         };
+        groupSearchTerm = formData.group;
+        jumpId = conn.metadata?.jump_connection_id || '';
+        jumpSecrets = {};
+        autoReconnect = conn.metadata?.auto_reconnect === 'true';
         assetType = conn.type || 'ssh';
         authType = conn.auth_type || 'password';
         if (assetType === 'docker') {
@@ -737,7 +796,7 @@
     loadConnectionData();
   }
 
-  $: if (isOpen && (assetType === 'tunnel' || (assetType === 'docker' && dockerTransport === 'ssh')) && !sshConnectionsLoaded) {
+  $: if (isOpen && (assetType === 'ssh' || assetType === 'tunnel' || (assetType === 'docker' && dockerTransport === 'ssh')) && !sshConnectionsLoaded) {
     loadSSHConnections();
   }
 
@@ -918,7 +977,7 @@
     </div>
    </div>
 
-   <form on:submit|preventDefault={handleSubmit} class="space-y-3">
+   <form on:submit|preventDefault={handleSubmit} on:input={() => { if (isTunnel) tunnelError = testResult = ''; }} class="space-y-3">
       <div>
        <label class={labelClass} for="connection-name">
          连接名称 <span class="ops-required">*</span>
@@ -938,13 +997,13 @@
          <label class={labelClass} for="tunnel-server">
            SSH 服务器 <span class="ops-required">*</span>
          </label>
-         <select id="tunnel-server" bind:value={tunnelServerId} class={inputClass}>
+         <select id="tunnel-server" bind:value={tunnelServerId} on:change={() => { tunnelError = testResult = ''; }} class={inputClass}>
            <option value="">请选择服务器</option>
-           {#each sshConnections as conn (conn.id)}
+           {#each tunnelServers as conn (conn.id)}
              <option value={conn.id}>{conn.name} · {conn.username || conn.user}@{conn.host}:{conn.port}</option>
            {/each}
          </select>
-         {#if sshConnectionsLoaded && sshConnections.length === 0}
+         {#if sshConnectionsLoaded && tunnelServers.length === 0}
            <p class="mt-1 text-[10px] ops-help">暂无已保存的 SSH 服务器，请先添加 SSH 连接。</p>
          {/if}
          <p class="mt-1 text-[10px] ops-help">隧道会自行建立后台 SSH 连接，不需要打开终端。</p>
@@ -1055,6 +1114,35 @@
      {/if}
 
      {#if assetType === 'ssh'}
+       <div>
+         <label for="ssh-jump" class={labelClass}>跳板机</label>
+         <select id="ssh-jump" class={inputClass} bind:value={jumpId} on:change={() => { jumpSecrets = {}; testResult = ''; }}>
+           <option value="">直接连接</option>
+           {#if jumpId && !selectedJump}
+             <option value={jumpId} disabled>原跳板机不可用，请重新选择</option>
+           {/if}
+           {#each jumpOptions as conn (conn.id)}
+             <option value={conn.id}>{conn.name} · {conn.user}@{conn.host}:{conn.port}</option>
+           {/each}
+         </select>
+         {#if selectedJump}
+           <p class="mt-2 text-xs ops-help break-all">{jumpSteps.map(c => c.name).concat(formData.host || '目标机').join(' → ')}</p>
+           {#each jumpSteps as step, index (step.id)}
+             <label for={'ssh-jump-secret-' + index} class="block mt-2 mb-1 text-xs ops-field-label">
+               {step.name} · {step.auth_type === 'key' ? '密钥口令' : '密码'}（仅测试时使用）
+             </label>
+             <input id={'ssh-jump-secret-' + index} type="password" autocomplete="off" class={inputClass} bind:value={jumpSecrets[step.id]}
+               placeholder={step.auth_type === 'key' ? '未加密的私钥可留空' : '留空使用跳板机已保存的密码'} />
+           {/each}
+         {/if}
+         <label class="flex items-center gap-2 mt-3 text-xs ops-field-label">
+           <input id="ssh-auto-reconnect" type="checkbox" bind:checked={autoReconnect} class="accent-control" />
+           断线自动重连
+         </label>
+         {#if autoReconnect}
+           <p class="mt-1 text-xs ops-help">仅在当前会话内复用认证信息，最多重试 5 次。重连后打开新的 Shell，不重发命令。</p>
+         {/if}
+       </div>
        <div>
          <div class={labelClass}>
            认证方式
@@ -1252,6 +1340,8 @@
          }} />
          使用空密码连接
        </label>
+     {:else if formData.dbType === 'memcached'}
+       <p class="ops-help">使用 Memcached 文本协议，仅支持无认证实例。</p>
      {:else if supportsAuthNone}
        <div>
          <div class={labelClass}>认证方式</div>
@@ -1271,7 +1361,17 @@
              <div class="text-xs font-medium">密码</div>
            </button>
          </div>
-         <p class="mt-0.5 text-[10px] ops-help">无认证 Broker 选择「无」即可测试与保存，不必填密码。</p>
+         <p class="mt-0.5 text-[10px] ops-help">
+           {#if formData.dbType === 'kafka' && authType === 'password'}
+             仅支持 SASL/SCRAM-SHA-256，未启用 TLS。请填写对应的 Broker 监听端口。
+           {:else if formData.dbType === 'rabbitmq' && authType === 'none'}
+             使用 RabbitMQ 默认访客账号。自定义账号请选择「密码」。
+           {:else if formData.dbType === 'opensearch'}
+             使用 HTTPS 时请在主机名前填写 https://，端口单独填写。
+           {:else}
+             服务未开启认证时选择「无」。
+           {/if}
+         </p>
        </div>
      {/if}
 
@@ -1288,7 +1388,7 @@
             autocapitalize="off"
             autocorrect="off"
             spellcheck={false}
-            placeholder={supportsAuthNone ? '可选' : 'root'}
+            placeholder={supportsAuthNone && !requiresDatabaseUsername ? '可选' : 'root'}
             class={inputClass}
           />
         </div>
@@ -1345,21 +1445,26 @@
       {#if assetType === 'database'}
        <div>
          <label class={labelClass} for="database-name">
-           {localDatabase ? '数据库文件或 JDBC URL' : isOracleDatabase ? '服务名 / SID' : '数据库名'}
+           {isH2 ? 'H2 数据库名或路径' : isMongo ? '默认数据库（可选）' : localDatabase ? '数据库文件或 JDBC URL' : isOracleDatabase ? '服务名 / SID' : '数据库名'}
          </label>
          <div class="flex gap-2">
          <input
            type="text"
            id="database-name"
            bind:value={formData.database}
-           placeholder={localDatabase ? '文件路径或 :memory:' : isOracleDatabase ? '例如：ORCL 或 pdb1' : product?.database || '例如：production_db'}
+           placeholder={isH2 ? '~/test、mem:test 或 file:~/test' : isMongo ? '连接后选择数据库' : localDatabase ? '文件路径或 :memory:' : isOracleDatabase ? '例如：ORCL 或 pdb1' : product?.database || '例如：production_db'}
            class={inputClass}
          />
-         {#if localDatabase}
+         {#if localDatabase || isH2}
            <button type="button" class="shrink-0 px-3 ops-soft-button rounded-md text-xs" on:click={selectDatabaseFile}>选择文件</button>
          {/if}
          </div>
-         {#if localDatabase}
+         {#if isH2}
+           <p class="mt-1 text-xs ops-help">TCP 填服务端库名或路径。本地文件填 file:~/test，连接时可能创建文件。内存库填 mem:test，最后一个连接断开后清空。</p>
+         {:else if isMongo && authType === 'password'}
+           <label class={labelClass + ' mt-2'} for="mongo-source">认证数据库（authSource）</label>
+           <input id="mongo-source" class={inputClass} bind:value={formData.mongoAuthSource} placeholder="admin" />
+         {:else if localDatabase}
            <p class="mt-1 text-xs ops-help">测试或连接时可能创建文件。使用 :memory: 时断开即清空。</p>
          {/if}
        </div>
@@ -1440,7 +1545,7 @@
          disabled={testingConnection}
          class="px-3 py-1.5 ops-soft-button rounded-md text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
        >
-         {testingConnection ? '测试中...' : '测试连接'}
+         {isTunnel ? '检查配置' : testingConnection ? '测试中...' : '测试连接'}
        </button>
         <button
           type="submit"

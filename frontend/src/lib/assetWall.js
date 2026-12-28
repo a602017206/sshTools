@@ -110,9 +110,10 @@ export function buildAssetCards(assets, sessions, probes, metrics) {
   const sessionList = Array.isArray(sessions) ? sessions : [];
   return (assets || []).map((asset) => {
     const session = findConnectedSession(asset, sessionList);
-    const probe = probes?.get?.(asset.id) || null;
+    const viaJump = Boolean(asset.metadata?.jump_connection_id);
+    const probe = viaJump ? null : probes?.get?.(asset.id) || null;
     const metric = session ? metrics?.get?.(session.sessionId) || null : null;
-    const probeExcluded = asset.metadata?.status_wall_excluded === 'true';
+    const probeExcluded = !viaJump && asset.metadata?.status_wall_excluded === 'true';
 
     let state = ASSET_STATE_UNKNOWN;
     if (session) state = ASSET_STATE_CONNECTED;
@@ -131,6 +132,7 @@ export function buildAssetCards(assets, sessions, probes, metrics) {
       asset,
       state,
       probeExcluded,
+      viaJump,
       onBoard: asset.metadata?.wall_on_board === 'true',
       wallMetrics: parseWallMetrics(asset.metadata?.wall_metrics),
       metricRows: buildMetricRows(parseWallMetrics(asset.metadata?.wall_metrics), metric),

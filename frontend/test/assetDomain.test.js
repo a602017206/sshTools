@@ -60,3 +60,9 @@ test('groupDatabaseTypesByDomain 按域分组类型列表', () => {
   assert.deepEqual(groups.find((group) => group.id === 'cache').types.map((item) => item.value), ['redis']);
   assert.deepEqual(groups.find((group) => group.id === 'database').types.map((item) => item.value), ['mysql', 'mongodb']);
 });
+
+test('隧道入口只展示隧道，新增表单使用隧道类型', () => {
+  const tunnel = { id: 't', type: 'tunnel', metadata: { server_connection_id: 's' } };
+  assert.deepEqual(filterAssetsByDomain([{ id: 's', type: 'ssh' }, tunnel], 'tunnel'), [tunnel]);
+  assert.equal(defaultAssetTypeForDomain('tunnel').assetType, 'tunnel');
+});

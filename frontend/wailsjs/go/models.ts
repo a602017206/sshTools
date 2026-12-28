@@ -79,6 +79,12 @@ export namespace config {
 	    theme_mode: string;
 	    use_system_theme: boolean;
 	    accent_color: string;
+	    workspace_style: string;
+	    ambient_effects: boolean;
+	    terminal_transparency: number;
+	    terminal_blur: number;
+	    panel_transparency: number;
+	    panel_blur: number;
 	    font_family: string;
 	    font_size: number;
 	    terminal_theme: string;
@@ -112,6 +118,7 @@ export namespace config {
 	    session_log_enabled: boolean;
 	    session_log_retention_days: number;
 	    session_log_redact_enabled: boolean;
+	    hide_ops_commands: boolean;
 	    command_suggest_enabled: boolean;
 	    command_suggest_limit: number;
 	    command_suggest_tab_accept: boolean;
@@ -129,6 +136,12 @@ export namespace config {
 	        this.theme_mode = source["theme_mode"];
 	        this.use_system_theme = source["use_system_theme"];
 	        this.accent_color = source["accent_color"];
+	        this.workspace_style = source["workspace_style"];
+	        this.ambient_effects = source["ambient_effects"];
+	        this.terminal_transparency = source["terminal_transparency"];
+	        this.terminal_blur = source["terminal_blur"];
+	        this.panel_transparency = source["panel_transparency"];
+	        this.panel_blur = source["panel_blur"];
 	        this.font_family = source["font_family"];
 	        this.font_size = source["font_size"];
 	        this.terminal_theme = source["terminal_theme"];
@@ -162,6 +175,7 @@ export namespace config {
 	        this.session_log_enabled = source["session_log_enabled"];
 	        this.session_log_retention_days = source["session_log_retention_days"];
 	        this.session_log_redact_enabled = source["session_log_redact_enabled"];
+	        this.hide_ops_commands = source["hide_ops_commands"];
 	        this.command_suggest_enabled = source["command_suggest_enabled"];
 	        this.command_suggest_limit = source["command_suggest_limit"];
 	        this.command_suggest_tab_accept = source["command_suggest_tab_accept"];
@@ -621,6 +635,16 @@ export namespace docker {
 	    State: string;
 	    Status: string;
 	    Ports: string;
+	    RestartCount: number;
+	    Health: string;
+	    ExitCode: number;
+	    OOMKilled: boolean;
+	    StateError: string;
+	    StartedAt: string;
+	    FinishedAt: string;
+	    RestartPolicy: string;
+	    MemoryLimit: number;
+	    NanoCPUs: number;
 	    NetworkMode: string;
 	    Created: number;
 	    Mounts: string[];
@@ -640,6 +664,16 @@ export namespace docker {
 	        this.State = source["State"];
 	        this.Status = source["Status"];
 	        this.Ports = source["Ports"];
+	        this.RestartCount = source["RestartCount"];
+	        this.Health = source["Health"];
+	        this.ExitCode = source["ExitCode"];
+	        this.OOMKilled = source["OOMKilled"];
+	        this.StateError = source["StateError"];
+	        this.StartedAt = source["StartedAt"];
+	        this.FinishedAt = source["FinishedAt"];
+	        this.RestartPolicy = source["RestartPolicy"];
+	        this.MemoryLimit = source["MemoryLimit"];
+	        this.NanoCPUs = source["NanoCPUs"];
 	        this.NetworkMode = source["NetworkMode"];
 	        this.Created = source["Created"];
 	        this.Mounts = source["Mounts"];
@@ -650,6 +684,7 @@ export namespace docker {
 	}
 	export class ContainerSummary {
 	    ID: string;
+	    FullID: string;
 	    Name: string;
 	    Image: string;
 	    Status: string;
@@ -664,6 +699,7 @@ export namespace docker {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.ID = source["ID"];
+	        this.FullID = source["FullID"];
 	        this.Name = source["Name"];
 	        this.Image = source["Image"];
 	        this.Status = source["Status"];
@@ -1057,6 +1093,7 @@ export namespace service {
 	export class NativeResource {
 	    kind: string;
 	    name: string;
+	    keyType?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new NativeResource(source);
@@ -1066,6 +1103,7 @@ export namespace service {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.kind = source["kind"];
 	        this.name = source["name"];
+	        this.keyType = source["keyType"];
 	    }
 	}
 	export class NativeResourceDetails {
@@ -1458,6 +1496,7 @@ export namespace ssh {
 	}
 	
 	export class TransferProgress {
+	    resumed_at?: number;
 	    transfer_id: string;
 	    session_id: string;
 	    filename: string;
@@ -1477,6 +1516,7 @@ export namespace ssh {
 	        this.transfer_id = source["transfer_id"];
 	        this.session_id = source["session_id"];
 	        this.filename = source["filename"];
+	        this.resumed_at = source["resumed_at"];
 	        this.bytes_sent = source["bytes_sent"];
 	        this.total_bytes = source["total_bytes"];
 	        this.percentage = source["percentage"];

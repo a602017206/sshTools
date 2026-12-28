@@ -16,8 +16,8 @@ const workspaceByType = {
     title: 'MongoDB 数据库',
     resourceLabel: '数据库',
     childLabel: '集合',
-    description: '展开数据库可浏览其中的集合；当前为只读浏览。',
-    canExpand: true
+    description: '按数据库和集合筛选、排序和维护文档。',
+    canExpand: true, canQuery: true, canWrite: true, canDelete: true
   },
   elasticsearch: {
     title: 'Elasticsearch 索引',
@@ -34,10 +34,11 @@ const workspaceByType = {
     showSessionOverview: true
   },
   memcached: {
-    title: 'Memcached 统计',
+    title: 'Memcached 缓存',
     resourceLabel: '统计项',
     childLabel: '',
-    description: '当前显示服务统计项；不提供键枚举或写入操作。',
+    description: '查看统计，按完整键名读取、新增、修改和删除文本缓存。',
+    canQuery: true, canWrite: true, canDelete: true,
     canExpand: false
   },
   cassandra: {
@@ -69,10 +70,10 @@ const workspaceByType = {
     canExpand: false
   },
   kafka: {
-    title: 'Kafka Topic',
+    title: 'Kafka',
     resourceLabel: 'Topic',
     childLabel: '',
-    description: '按分区和位点调试消息，支持本地模拟与真实收发。',
+    description: '监控集群与消费积压，按分区和位点调试消息。',
     canExpand: false,
     canDescribe: true,
     canQuery: true,
@@ -114,14 +115,17 @@ const fallbackWorkspace = {
 
 export function nativeDatabaseWorkspace(databaseType) {
   const type = String(databaseType || '').toLowerCase();
-  if (type === 'opensearch') return workspaceByType.elasticsearch;
+  if (type === 'opensearch') return { ...workspaceByType.elasticsearch, title: 'OpenSearch 索引' };
+  if (type === 'keydb' || type === 'valkey') return { ...workspaceByType.redis, title: (type === 'keydb' ? 'KeyDB' : 'Valkey') + ' 键空间' };
   return workspaceByType[type] || fallbackWorkspace;
 }
 
-/** @returns {'redis'|'elasticsearch'|'kafka'|'generic'} */
+/** @returns {'mongodb'|'memcached'|'redis'|'elasticsearch'|'kafka'|'generic'} */
 export function resolveNativeWorkspaceKind(databaseType) {
   const type = String(databaseType || '').toLowerCase();
-  if (type === 'redis') return 'redis';
+  if (type === 'mongodb') return 'mongodb';
+  if (['redis', 'keydb', 'valkey'].includes(type)) return 'redis';
+  if (type === 'memcached') return 'memcached';
   if (type === 'elasticsearch' || type === 'opensearch') return 'elasticsearch';
   if (type === 'kafka' || type === 'rocketmq' || type === 'rabbitmq') return 'kafka';
   return 'generic';

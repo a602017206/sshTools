@@ -75,6 +75,8 @@ type App struct {
 	sessionCharset        map[string]string
 	sessionLogService     *service.SessionLogService
 	commandHistoryService *service.CommandHistoryService
+	sshQuestions          sync.Map
+	sshRetries            sync.Map
 	sessionConnectionMu   sync.Mutex
 	sessionConnection     map[string]string
 }
@@ -147,6 +149,7 @@ func (a *App) startup(ctx context.Context) {
 
 	// Initialize services
 	a.connectionService = service.NewConnectionService(configManager, credentialStore)
+	a.connectionService.HostKeys = &ssh.HostKeys{Confirm: a.confirmHostKey}
 	a.sessionService = service.NewSessionService(sessionManager)
 	a.sftpService = service.NewSFTPService(sessionManager, transferManager)
 	a.monitorService = service.NewMonitorService(sessionManager)
@@ -180,6 +183,9 @@ func (a *App) startup(ctx context.Context) {
 	a.databaseService = service.NewDatabaseServiceWithGateway(a.configManager, a.jdbcGateway)
 	a.nativeDatabaseService = service.NewNativeDatabaseService(map[service.NativeDatabaseType]service.NativeDatabaseProvider{
 		service.NativeDatabaseTypeRedis:         service.NewDefaultRedisNativeProvider(),
+		service.NativeDatabaseTypeValkey:        service.NewDefaultRedisNativeProvider(),
+		service.NativeDatabaseTypeKeyDB:         service.NewDefaultRedisNativeProvider(),
+		service.NativeDatabaseTypeOpenSearch:    service.NewDefaultElasticsearchNativeProvider(),
 		service.NativeDatabaseTypeMongoDB:       service.NewDefaultMongoNativeProvider(),
 		service.NativeDatabaseTypeElasticsearch: service.NewDefaultElasticsearchNativeProvider(),
 		service.NativeDatabaseTypeMemcached:     service.NewDefaultMemcachedNativeProvider(),
@@ -290,6 +296,7 @@ func buildJDBCServices(root string, agentJar []byte, deps jdbcServiceDependencie
 }
 
 func (a *App) shutdown(context.Context) {
+	a.sshRetries.Clear()
 	// 先关闭业务连接，再停 JDBC agent / 本地子进程，避免残留连接与孤儿进程。
 	if a.databaseService != nil {
 		if err := a.databaseService.CloseAllSessions(); err != nil {
@@ -343,11 +350,21 @@ func (a *App) GetConnection(id string) (config.ConnectionConfig, error) {
 
 // AddConnection adds a new SSH connection
 func (a *App) AddConnection(conn config.ConnectionConfig) error {
+	if conn.Type == "tunnel" && a.tunnelService != nil {
+		if err := a.tunnelService.ValidateConfig(conn); err != nil {
+			return err
+		}
+	}
 	return a.connectionService.AddConnection(conn)
 }
 
 // UpdateConnection updates an existing SSH connection
 func (a *App) UpdateConnection(conn config.ConnectionConfig) error {
+	if conn.Type == "tunnel" && a.tunnelService != nil {
+		if err := a.tunnelService.ValidateConfig(conn); err != nil {
+			return err
+		}
+	}
 	// 隧道配置变更前先停止运行中的隧道，避免界面与实际监听不一致。
 	if a.tunnelService != nil {
 		_ = a.tunnelService.Stop(conn.ID)
@@ -405,7 +422,36 @@ func (a *App) clearSessionCharset(sessionID string) {
 }
 
 func (a *App) ConnectSSH(sessionID, host string, port int, user, authType, authValue, passphrase string, cols, rows int) error {
-	err := a.sessionService.ConnectSSH(sessionID, host, port, user, authType, authValue, passphrase, cols, rows, func(data []byte) {
+	return a.startSSH(sessionID, service.SSHLogin(host, port, user, authType, authValue, passphrase), cols, rows)
+}
+
+func (a *App) ConnectSSHViaJump(sessionID, host string, port int, user, authType, authValue, passphrase string, cols, rows int, jumpID, jumpSecret string) error {
+	jump, err := a.connectionService.JumpConfig(jumpID, jumpSecret)
+	if err != nil {
+		return err
+	}
+	cfg := service.SSHLogin(host, port, user, authType, authValue, passphrase)
+	cfg.Jump = jump
+	return a.startSSH(sessionID, cfg, cols, rows)
+}
+
+func (a *App) TestConnectionViaJump(host string, port int, user, authType, authValue, passphrase, jumpID, jumpSecret string) error {
+	jump, err := a.connectionService.JumpConfig(jumpID, jumpSecret)
+	if err != nil {
+		return err
+	}
+	cfg := service.SSHLogin(host, port, user, authType, authValue, passphrase)
+	cfg.Jump = jump
+	cfg.HostKeys = a.connectionService.HostKeys
+	return service.TestSSHLogin(cfg)
+}
+
+func (a *App) startSSH(sessionID string, cfg *ssh.Config, cols, rows int) error {
+	if cfg.HostKeys == nil {
+		cfg.HostKeys = a.connectionService.HostKeys
+	}
+	host, user, port := cfg.Host, cfg.User, cfg.Port
+	err := a.sessionService.StartSSH(sessionID, cfg, cols, rows, func(data []byte) {
 		cwd := a.parseCWDFromOutput(sessionID, data)
 		if cwd != "" {
 			runtime.EventsEmit(a.ctx, "ssh:cwd:"+sessionID, cwd)
@@ -418,14 +464,19 @@ func (a *App) ConnectSSH(sessionID, host string, port int, user, authType, authV
 		payload := map[string]string{"reason": "closed"}
 		if err != nil && err != io.EOF {
 			payload["error"] = err.Error()
+			payload["reason"] = "disconnected"
 		}
+		if payload["reason"] == "closed" {
+			a.sshRetries.Delete(sessionID)
+		}
+		a.releaseSSH(sessionID)
 		runtime.EventsEmit(a.ctx, "ssh:closed:"+sessionID, payload)
 	})
 
 	if err == nil {
 		fmt.Printf("SSH session started: %s (%s@%s:%d)\n", sessionID, user, host, port)
 		a.rememberCopilotSession(sessionID, host, user)
-		a.setupCWDTracking(sessionID)
+		a.sessionService.StartCWDTracking(sessionID)
 	}
 	return err
 }
@@ -580,16 +631,6 @@ func (a *App) parseCWDFromOutput(sessionID string, data []byte) string {
 	return ""
 }
 
-func (a *App) setupCWDTracking(sessionID string) {
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		promptCmd := `export PROMPT_COMMAND='echo -ne "\033]0;CWD:$(pwd)\007"'` + "\n"
-		if err := a.sessionService.SendData(sessionID, promptCmd); err != nil {
-			fmt.Printf("Failed to setup CWD tracking for session %s: %v\n", sessionID, err)
-		}
-	}()
-}
-
 // SendSSHData sends data to an SSH session
 func (a *App) SendSSHData(sessionID string, data string) error {
 	encoded, err := ssh.EncodeFromUTF8(a.sessionCharsetFor(sessionID), data)
@@ -615,6 +656,11 @@ func (a *App) ResizeSSH(sessionID string, cols, rows int) error {
 
 // CloseSSH closes an SSH session
 func (a *App) CloseSSH(sessionID string) error {
+	a.sshRetries.Delete(sessionID)
+	return a.releaseSSH(sessionID)
+}
+
+func (a *App) releaseSSH(sessionID string) error {
 	if a.copilotService != nil {
 		a.copilotService.Cancel(sessionID)
 	}
@@ -1095,6 +1141,7 @@ func (a *App) UpdateFileManagerSettings(connectionId string, settings map[string
 
 // UploadFiles uploads multiple files
 func (a *App) emitSFTPProgress(progress ssh.TransferProgress) {
+	runtime.EventsEmit(a.ctx, "sftp:all-progress", progress)
 	runtime.EventsEmit(a.ctx, sftpProgressEventPrefix+progress.TransferID, progress)
 	if progress.SessionID != "" {
 		runtime.EventsEmit(a.ctx, sftpSessionProgressEventPrefix+progress.SessionID, progress)
@@ -1179,6 +1226,15 @@ func (a *App) GetFileInfo(sessionID string, path string) (*ssh.FileInfo, error) 
 // SearchDirectories searches for directories matching the query recursively
 func (a *App) SearchDirectories(sessionID string, searchPath string, query string, maxDepth int, maxResults int) ([]ssh.SearchResult, error) {
 	return a.sftpService.SearchDirectories(sessionID, searchPath, query, maxDepth, maxResults)
+}
+
+func (a *App) DiscardPausedTransfer(transferID, sessionID string) error {
+	return a.sftpService.DiscardPausedTransfer(transferID, sessionID)
+}
+
+func (a *App) PauseTransfer(transferID string) error { return a.sftpService.PauseTransfer(transferID) }
+func (a *App) ResumeTransfer(transferID, sessionID string) (string, error) {
+	return a.sftpService.ResumeTransfer(transferID, sessionID, a.emitSFTPProgress)
 }
 
 // CancelTransfer cancels a file transfer
@@ -1694,6 +1750,11 @@ func (a *App) ConnectDatabaseWithProfile(sessionID, host string, port int, user,
 
 func (a *App) ConnectDatabaseWithOptions(sessionID, host string, port int, user, password, dbType, database, driverProfileID string, properties map[string]string) error {
 	return a.databaseService.ConnectDatabaseWithProfileAndProperties(sessionID, host, port, user, password, dbType, database, driverProfileID, properties)
+}
+
+// OpenDatabaseQuerySession 为 SQL 编辑器绑定选中的数据库和 Schema。
+func (a *App) OpenDatabaseQuerySession(sessionID, database, schema string) (string, error) {
+	return a.databaseService.OpenQuerySession(sessionID, database, schema)
 }
 
 func (a *App) ExecuteDatabaseQuery(sessionID, query string) (string, error) {

@@ -1,5 +1,8 @@
 <script>
-  import { onMount } from 'svelte';
+  import { paneSize } from '../stores.js';
+  import { resizePane } from '../lib/paneResize.js';
+  import StatusFilters from './ui/StatusFilters.svelte';
+  import { onMount, tick } from 'svelte';
   import ConfirmDialog from './ui/ConfirmDialog.svelte';
   import DockerContainerDetail from './DockerContainerDetail.svelte';
   import DockerResourceDetail from './DockerResourceDetail.svelte';
@@ -20,17 +23,21 @@
   } from '../lib/dockerContainerActions.js';
   import {
     containerField,
+    containerKey,
+    inspectContainerWithRefresh,
     dockerTransportLabel,
     filterContainersByQuery,
     formatContainerCreated,
-    isContainerRunning,
     usedCliFallback,
-    visibleContainers,
+    containerGroup,
+    containerAttention,
+    sortContainers,
     clampDockerDetailWidth,
-    DEFAULT_DOCKER_DETAIL_WIDTH
+    DEFAULT_DOCKER_DETAIL_WIDTH, MIN_DOCKER_DETAIL_WIDTH, MAX_DOCKER_DETAIL_WIDTH
   } from '../lib/dockerWorkspace.js';
 
   export let sessionId = '';
+  export let active = false;
   export let connection = null;
   /** (connected: boolean, error: string) => void，供 TerminalPanel 同步页签状态 */
   export let onStatus = () => {};
@@ -42,7 +49,17 @@
   let status = 'idle'; // idle | connecting | connected | error
   let errorMessage = '';
   let loading = false;
-  let onlyRunning = false;
+  let group = '';
+  let sort = '';
+  let interval = 0;
+  let timer;
+  let refreshedAt = '';
+  let inspector;
+  const filters = [
+    { id: '', label: '全部' }, { id: 'running', label: '运行中', tone: 'success' },
+    { id: 'stopped', label: '已停止' }, { id: 'paused', label: '暂停', tone: 'warn' },
+    { id: 'attention', label: '需关注', tone: 'alert' }
+  ];
   let containers = [];
   let destroyed = false;
 
@@ -55,6 +72,7 @@
   let removeForce = false;
   let showRemoveConfirm = false;
   export let selectedContainerId = '';
+  let selectedSummary = null;
   export let selectedDetail = null;
   let detailError = '';
 
@@ -73,44 +91,37 @@
   let showResRemoveConfirm = false;
   let resBusyKey = '';
 
-  // 详情侧栏宽度（仅会话内记忆，不落盘）
-  let detailWidth = DEFAULT_DOCKER_DETAIL_WIDTH;
-  let detailResizeStartX = 0;
-  let detailResizeStartWidth = 0;
+  const detailSize = paneSize('dockerDetail', DEFAULT_DOCKER_DETAIL_WIDTH, MIN_DOCKER_DETAIL_WIDTH, MAX_DOCKER_DETAIL_WIDTH);
+  $: detailWidth = $detailSize;
   let dockerMainEl = null;
+  $: detailResize = {
+    value:detailWidth, reverse:true, reset:DEFAULT_DOCKER_DETAIL_WIDTH,
+    min:MIN_DOCKER_DETAIL_WIDTH, max:MAX_DOCKER_DETAIL_WIDTH,
+    measure:handle => handle.parentElement.getBoundingClientRect().width,
+    set:next => detailSize.set(clampDockerDetailWidth(next,dockerMainEl?.clientWidth)),
+    onReset:detailSize.set
+  };
 
-  function startDetailResize(event) {
-    event.preventDefault();
-    detailResizeStartX = event.clientX;
-    detailResizeStartWidth = clampDockerDetailWidth(detailWidth, dockerMainEl?.clientWidth || 0);
-    window.addEventListener('pointermove', resizeDetail);
-    window.addEventListener('pointerup', stopDetailResize, { once: true });
-  }
-
-  function resizeDetail(event) {
-    const mainWidth = dockerMainEl?.clientWidth || 0;
-    const proposed = detailResizeStartWidth - (event.clientX - detailResizeStartX);
-    detailWidth = clampDockerDetailWidth(proposed, mainWidth);
-  }
-
-  function stopDetailResize() {
-    window.removeEventListener('pointermove', resizeDetail);
-    window.removeEventListener('pointerup', stopDetailResize);
-  }
-
+  $: connected = status === 'connected';
   $: transportLabel = dockerTransportLabel(connection);
   $: searchQuery = searchQueries[resourceKind] ?? '';
-  $: rows = filterContainersByQuery(
-    visibleContainers(containers, onlyRunning),
-    searchQueries.containers ?? ''
-  );
+  $: searched = filterContainersByQuery(containers, searchQueries.containers);
+  $: statuses = filters.map(item => ({ ...item, count: searched.filter(row => containerGroup(row, item.id)).length }));
+  $: rows = sortContainers(searched.filter(row => containerGroup(row, group)), sort);
+  $: {
+    clearInterval(timer);
+    if (active && connected && resourceKind === 'containers' && interval) {
+      timer = setInterval(() => {
+        if (!document.hidden && !busyId && !loading && !menu && !showRemoveConfirm) refreshContainers();
+      }, interval * 1000);
+    }
+  }
   $: visibleResourceRows = filterResourceRows(
     resourceKind,
     resourceRows,
     searchQueries[resourceKind] ?? ''
   );
   $: cliFallback = usedCliFallback(containers);
-  $: connected = status === 'connected';
 
   function bindings() {
     return window.wailsBindings || {};
@@ -135,6 +146,7 @@
       if (destroyed) return;
       status = 'connected';
       onStatus(true, '');
+      await tick();
       await refresh();
     } catch (error) {
       if (destroyed) return;
@@ -301,24 +313,24 @@
 
   async function refreshContainers() {
     const { ListDockerContainers } = bindings();
-    if (!connected || typeof ListDockerContainers !== 'function') return;
+    if (!connected || resourceKind !== 'containers' || typeof ListDockerContainers !== 'function') return;
+    const token = ++resourceToken;
     loading = true;
     try {
-      // all=true 取全部容器，「仅运行中」在前端筛选，切换无需再请求
+      // 状态分组使用同一份容器列表，切换无需再请求。
       const list = await ListDockerContainers(sessionId, true);
-      if (destroyed) return;
+      if (destroyed || token !== resourceToken) return;
+      if (list != null && !Array.isArray(list)) throw new Error('Docker 返回的容器列表格式异常');
+      refreshedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
       containers = Array.isArray(list) ? list : [];
       errorMessage = '';
+      return containers;
     } catch (error) {
-      if (destroyed) return;
+      if (destroyed || token !== resourceToken) return;
       errorMessage = errText(error);
     } finally {
-      loading = false;
+      if (token === resourceToken) loading = false;
     }
-  }
-
-  function containerKey(container) {
-    return String(containerField(container, 'ID') || containerField(container, 'Name'));
   }
 
   function containerLabel(container) {
@@ -355,28 +367,49 @@
     menu = null;
   }
 
+  async function showLogs(container) {
+    if (selectedContainerId !== containerKey(container)) openDetail(container);
+    await tick();
+    inspector?.openLogs();
+  }
+
   async function openDetail(container) {
     const id = containerKey(container);
     if (!id) return;
+    const token = ++inspectToken;
+    const isCurrent = () => !destroyed && token === inspectToken && selectedContainerId === id;
     selectedContainerId = id;
+    selectedSummary = container;
     selectedDetail = null;
     detailError = '';
     onSelect(id, null);
     const { InspectDockerContainer } = bindings();
-    if (typeof InspectDockerContainer !== 'function') return;
+    if (typeof InspectDockerContainer !== 'function') {
+      detailError = '容器详情功能不可用';
+      return;
+    }
     try {
-      const detail = await InspectDockerContainer(sessionId, id);
-      if (destroyed || selectedContainerId !== id) return;
-      selectedDetail = detail || null;
+      const detail = await inspectContainerWithRefresh(
+        id, target => InspectDockerContainer(sessionId, target), refreshContainers, isCurrent
+      );
+      if (!isCurrent()) return;
+      if (!detail) {
+        closeDetail();
+        flashNotice(`容器 ${containerLabel(container)} 已不存在，已刷新列表。`);
+        return;
+      }
+      selectedDetail = detail;
       onSelect(id, selectedDetail);
     } catch (error) {
-      if (destroyed || selectedContainerId !== id) return;
+      if (!isCurrent()) return;
       detailError = errText(error);
     }
   }
 
   export function closeDetail() {
+    inspectToken += 1;
     selectedContainerId = '';
+    selectedSummary = null;
     selectedDetail = null;
     detailError = '';
     onSelect('', null);
@@ -465,7 +498,7 @@
     connect();
     return () => {
       destroyed = true;
-      stopDetailResize();
+      clearInterval(timer);
       if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
@@ -489,10 +522,10 @@
     </div>
     <div class="docker-actions">
       {#if resourceKind === 'containers'}
-        <label class="docker-filter">
-          <input type="checkbox" bind:checked={onlyRunning} />
-          仅运行中
-        </label>
+        <select aria-label="容器列表自动刷新" bind:value={interval}>
+          <option value={0}>手动刷新</option>
+          {#each [5, 15, 30, 60] as seconds}<option value={seconds}>每 {seconds} 秒</option>{/each}
+        </select>
       {/if}
       <input
         type="search"
@@ -534,6 +567,16 @@
     {/each}
   </div>
 
+  {#if connected && resourceKind === 'containers'}
+    <div class="container-tools">
+      <StatusFilters label="容器状态" items={statuses} bind:value={group} />
+      <span class="refresh-time">{refreshedAt ? '更新于 ' + refreshedAt : ''}</span>
+      <select aria-label="容器排序" bind:value={sort}>
+        <option value="">默认顺序</option><option value="name">名称升序</option>
+        <option value="newest">最新创建</option><option value="image">按镜像</option>
+      </select>
+    </div>
+  {/if}
   <div class="docker-main" bind:this={dockerMainEl}>
   <div class="docker-body">
     {#if status === 'connecting' || status === 'idle'}
@@ -617,32 +660,18 @@
         </div>
       {/if}
     {:else if rows.length === 0}
+      {#if actionNotice}<div class="docker-banner docker-notice" role="status">{actionNotice}</div>{/if}
       <div class="docker-empty" role="status">
         <p class="kicker">容器</p>
-        <h2>
-          {containers.length === 0
-            ? '没有容器'
-            : searchQueries.containers.trim()
-              ? '没有匹配的容器'
-              : onlyRunning
-                ? '没有运行中的容器'
-                : '没有容器'}
-        </h2>
-        <p class="detail">
-          {containers.length === 0
-            ? '该 Docker 引擎上还没有容器。'
-            : searchQueries.containers.trim()
-              ? '试试其他关键词。'
-              : onlyRunning
-                ? '取消「仅运行中」可查看已停止的容器。'
-                : '该 Docker 引擎上还没有容器。'}
-        </p>
+        <h2>{loading ? '正在读取容器…' : containers.length ? '没有符合条件的容器' : '没有容器'}</h2>
+        {#if !loading && (group || searchQueries.containers)}
+          <button class="docker-btn" on:click={() => { group = ''; searchQueries.containers = ''; }}>清除筛选</button>
+        {/if}
         {#if errorMessage}<p class="detail docker-error">{errorMessage}</p>{/if}
       </div>
     {:else}
       {#if errorMessage}<div class="docker-banner docker-error">{errorMessage}</div>{/if}
       {#if actionNotice}<div class="docker-banner docker-notice" role="status">{actionNotice}</div>{/if}
-      {#if detailError}<div class="docker-banner docker-error">详情加载失败：{detailError}</div>{/if}
       <div class="docker-table-wrap">
         <table class="docker-table">
           <thead>
@@ -657,7 +686,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each rows as container (containerField(container, 'ID') || containerField(container, 'Name'))}
+            {#each rows as container (containerKey(container))}
               <tr
                 class:docker-row--selected={selectedContainerId !== '' && selectedContainerId === containerKey(container)}
                 class:docker-row--busy={busyId !== '' && busyId === containerKey(container)}
@@ -665,15 +694,17 @@
                 on:contextmenu={(event) => openMenu(event, container)}
               >
                 <td class="docker-cell-name">
-                  <span class="ops-status-dot docker-dot" class:docker-dot--up={isContainerRunning(container)}></span>
+                  <span class="ops-status-dot docker-dot" class:docker-dot--up={containerGroup(container,'running')}
+                    class:paused={containerGroup(container,'paused')} class:problem={containerAttention(container)}></span>
                   {containerField(container, 'Name') || '-'}
                 </td>
                 <td>{containerField(container, 'Image') || '-'}</td>
-                <td>{containerField(container, 'Status') || '-'}</td>
+                <td class:attention={containerAttention(container)} title={containerField(container, 'Status')}>{containerField(container, 'Status') || '-'}</td>
                 <td class="docker-mono">{containerField(container, 'Ports') || '-'}</td>
                 <td class="docker-mono">{String(containerField(container, 'ID')).slice(0, 12) || '-'}</td>
                 <td>{formatContainerCreated(containerField(container, 'Created'))}</td>
-                <td class="docker-col-actions">
+                <td class="docker-col-actions quick">
+                  <button class="logs-link" on:click|stopPropagation={() => showLogs(container)}>日志</button>
                   <button
                     type="button"
                     class="docker-more"
@@ -697,11 +728,10 @@
       style={`width: ${detailWidth}px;`}
     >
       <div
-        class="docker-detail-resizer"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整详情栏宽度"
-        on:pointerdown={startDetailResize}
+        class="docker-detail-resizer ops-split-handle ops-split-handle-col"
+        role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整详情栏宽度"
+        aria-valuenow={detailWidth} aria-valuemin={MIN_DOCKER_DETAIL_WIDTH} aria-valuemax={MAX_DOCKER_DETAIL_WIDTH}
+        title="拖动调整详情栏宽度，双击还原" use:resizePane={detailResize}
       ></div>
       {#key selectedResourceKey}
         <DockerResourceDetail
@@ -720,16 +750,18 @@
       style={`width: ${detailWidth}px;`}
     >
       <div
-        class="docker-detail-resizer"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整详情栏宽度"
-        on:pointerdown={startDetailResize}
+        class="docker-detail-resizer ops-split-handle ops-split-handle-col"
+        role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整详情栏宽度"
+        aria-valuenow={detailWidth} aria-valuemin={MIN_DOCKER_DETAIL_WIDTH} aria-valuemax={MAX_DOCKER_DETAIL_WIDTH}
+        title="拖动调整详情栏宽度，双击还原" use:resizePane={detailResize}
       ></div>
       {#key selectedContainerId}
         <DockerContainerDetail
+          bind:this={inspector}
           {sessionId}
           containerId={selectedContainerId}
+          containerName={containerField(selectedSummary, 'Name')}
+          onRetry={() => openDetail(selectedSummary)}
           detail={selectedDetail}
           {detailError}
           onClose={closeDetail}
@@ -854,13 +886,21 @@
     flex-shrink: 0;
   }
 
-  .docker-filter {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    cursor: pointer;
+  .docker-toolbar, .docker-actions { flex-wrap:wrap; }
+  .docker-actions { max-width:100%; gap:8px; }
+  .docker-workspace { background:var(--bg-secondary); overflow:hidden; container: engine / inline-size; }
+  .container-tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 14px; background:var(--bg-tertiary); border-bottom:1px solid var(--border-primary); }
+  .docker-workspace select { color:var(--text-primary); font-size:12px; background:var(--bg-input); padding:5px 6px; border-radius:5px; border:1px solid var(--border-primary); }
+  .refresh-time { margin-left:auto; font-size:11px; font-variant-numeric:tabular-nums; color:var(--text-secondary); }
+  .docker-table .attention { color:var(--ops-alert); }
+  .docker-table .quick { position:sticky; right:0; background:var(--bg-secondary); border-left:1px solid var(--border-primary); }
+  .logs-link { font-size:12px; color:var(--accent-hover); cursor:pointer; margin-right:5px; }
+  .logs-link:hover { text-decoration:underline; }
+  @container engine (max-width:630px) {
+    .docker-main .docker-detail-shell { width:100% !important; max-width:100%; }
+    .docker-main:has(.docker-detail-shell) .docker-body { display:none; }
+    .docker-detail-resizer { display:none; }
+    .docker-actions .docker-search { width:120px; flex:1; }
   }
 
   .docker-search {
@@ -995,19 +1035,6 @@
     background: var(--glass-bg-strong);
   }
 
-  .docker-detail-resizer {
-    width: 6px;
-    flex: 0 0 6px;
-    cursor: col-resize;
-    touch-action: none;
-    background: transparent;
-  }
-
-  .docker-detail-resizer:hover,
-  .docker-detail-resizer:focus-visible {
-    background: color-mix(in srgb, var(--ops-signal, #1687d4) 28%, transparent);
-  }
-
   .docker-body {
     flex: 1;
     min-width: 0;
@@ -1113,10 +1140,13 @@
   }
 
   .docker-dot--up {
-    background: #22c55e;
+    background: var(--ops-success);
     opacity: 1;
   }
 
+  .docker-dot.paused { background:var(--ops-warn); opacity:1; }
+  .docker-dot.problem { background:var(--ops-alert); opacity:1; }
+  .docker-table th.docker-col-actions { right:0; z-index:2; background:var(--bg-secondary); }
   .docker-mono {
     font-family: var(--terminal-font-family);
   }

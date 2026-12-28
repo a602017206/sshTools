@@ -87,3 +87,32 @@ export function createThrottledAppender(flush, interval = LOG_FLUSH_INTERVAL_MS,
 export function asStringList(value) {
   return Array.isArray(value) ? value.map((item) => String(item)) : [];
 }
+
+const logLevels = {
+  error:/\b(error|fatal|panic|exception|failed|fail|err)\b|exception:|错误|失败|异常/i,
+  warn:/\b(warn|warning)\b|警告|告警/i,
+  info:/\b(info|notice)\b|信息/i,
+  debug:/\b(debug|trace)\b|调试/i
+};
+
+export function filterLogLines(text, query, errorsOnly, context = 0, caseSensitive = false) {
+  const level = errorsOnly === true ? 'error' : errorsOnly;
+  const needle = caseSensitive ? query.trim() : query.trim().toLowerCase();
+  if (!needle && !level) return { text, count:null };
+  const lines = text.split('\n');
+  const visible = [];
+  let count = 0;
+  let copied = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (level && !logLevels[level]?.test(line)) continue;
+    if (needle && !(caseSensitive ? line : line.toLowerCase()).includes(needle)) continue;
+    count++;
+    const start = Math.max(0, i - context, copied + 1);
+    const end = Math.min(lines.length - 1, i + context);
+    if (context && copied >= 0 && start > copied + 1) visible.push('···');
+    for (let j = start; j <= end; j++) visible.push(lines[j]);
+    copied = end;
+  }
+  return { text:visible.join('\n'), count };
+}

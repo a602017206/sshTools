@@ -1,8 +1,10 @@
 <script>
   import { onDestroy, tick } from 'svelte';
   import { EventsOn } from '../../wailsjs/runtime/runtime.js';
-  import { containerField, formatContainerCreated, isContainerRunning } from '../lib/dockerWorkspace.js';
+  import CopyValue from './ui/CopyValue.svelte';
+  import { dockerDiagnostics, dockerEnvironment, containerField, formatContainerCreated, isContainerRunning } from '../lib/dockerWorkspace.js';
   import {
+    filterLogLines,
     DEFAULT_LOG_TAIL,
     LOG_TAIL_OPTIONS,
     appendLogText,
@@ -16,6 +18,8 @@
 
   export let sessionId = '';
   export let containerId = '';
+  export let containerName = '';
+  export let onRetry = () => {};
   /** Inspect 结果（可能仍为 null：加载中） */
   export let detail = null;
   export let detailError = '';
@@ -31,6 +35,23 @@
   let logLoading = false;
   let logEl = null;
   let autoScroll = true;
+  let logQuery = '';
+  let level = '';
+  let context = 0;
+  let matchCase = false;
+  let snapshot = null;
+  $: displayedLog = snapshot ?? logText;
+  $: filtered = filterLogLines(displayedLog, logQuery, level, context, matchCase);
+
+  function toggleSnapshot() {
+    if (snapshot == null) {
+      appender.flush();
+      snapshot = logText;
+    } else {
+      snapshot = null;
+      resumeAutoScroll();
+    }
+  }
   let copied = false;
   let copiedTimer = null;
   let unsubscribe = null;
@@ -44,10 +65,14 @@
   });
 
   $: shortId = String(containerId).slice(0, 12);
-  $: title = containerField(detail, 'Name') || shortId;
+  $: title = containerField(detail, 'Name') || containerName || shortId;
   $: running = isContainerRunning(detail);
   $: mounts = asStringList(detail?.Mounts ?? detail?.mounts);
+  let envSearch = '';
+  let revealEnv = false;
+  $: diagnostics = dockerDiagnostics(detail);
   $: envList = asStringList(detail?.Env ?? detail?.env);
+  $: visibleEnv = dockerEnvironment(envList, envSearch, revealEnv);
   $: cmdText = asStringList(detail?.Cmd ?? detail?.cmd).join(' ');
   $: entrypointText = asStringList(detail?.Entrypoint ?? detail?.entrypoint).join(' ');
 
@@ -60,7 +85,7 @@
   }
 
   async function scrollToBottomIfNeeded() {
-    if (!autoScroll) return;
+    if (!autoScroll || snapshot != null) return;
     await tick();
     if (logEl && autoScroll) logEl.scrollTop = logEl.scrollHeight;
   }
@@ -105,6 +130,7 @@
   }
 
   async function loadLogs() {
+    snapshot = null;
     const { GetDockerContainerLogs } = bindings();
     const token = ++logToken;
     appender.cancel();
@@ -129,6 +155,7 @@
   }
 
   async function startFollow() {
+    snapshot = null;
     const { StartDockerContainerLogs } = bindings();
     if (typeof StartDockerContainerLogs !== 'function') {
       follow = false;
@@ -160,11 +187,16 @@
   }
 
   async function toggleFollow() {
+    snapshot = null;
     if (follow) await stopFollow();
     else {
       follow = true;
       await startFollow();
     }
+  }
+
+  export function openLogs() {
+    return selectTab('logs');
   }
 
   async function selectTab(tab) {
@@ -189,6 +221,7 @@
   }
 
   function clearLogs() {
+    snapshot = null;
     appender.cancel();
     logText = '';
   }
@@ -196,7 +229,10 @@
   async function copyLogs() {
     appender.flush();
     try {
-      await navigator.clipboard.writeText(logText);
+      const text = filterLogLines(snapshot ?? logText, logQuery, level, context, matchCase).text;
+      if (window.runtime?.ClipboardSetText) {
+        if (await window.runtime.ClipboardSetText(text) === false) throw new Error('剪贴板不可用');
+      } else await navigator.clipboard.writeText(text);
       copied = true;
       if (copiedTimer) clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => {
@@ -227,7 +263,7 @@
     <span class="ops-status-dot docker-detail-dot" class:docker-detail-dot--up={running}></span>
     <div class="docker-detail-title">
       <span class="docker-detail-name" title={title}>{title}</span>
-      <span class="docker-detail-id">{shortId}</span>
+      {#if title !== shortId}<span class="docker-detail-id">{shortId}</span>{/if}
     </div>
     <button
       type="button"
@@ -261,12 +297,22 @@
   {#if activeTab === 'overview'}
     <div class="docker-detail-body">
       {#if detailError}
-        <p class="docker-detail-error">详情加载失败：{detailError}</p>
+        <p class="docker-detail-error" role="alert">详情加载失败：{detailError}</p>
+        <button type="button" class="docker-detail-retry" on:click={onRetry}>重新加载详情</button>
       {:else if !detail}
         <p class="docker-detail-muted" role="status">加载中…</p>
       {:else}
+        <div class="detail-tools">
+          <button type="button" class="docker-detail-retry" on:click={onRetry}>刷新详情</button>
+          <CopyValue label="复制完整 ID" text={containerId}/>
+          <CopyValue label="复制诊断" text={() => [title, containerId, detail.State, ...diagnostics.map(row => row.join(' · '))].join('\n')}/>
+        </div>
+        {#if detail.StateError}<p class="docker-detail-error">{detail.StateError}</p>{/if}
         <dl class="docker-kv">
           <dt>状态</dt><dd>{containerField(detail, 'Status') || containerField(detail, 'State') || '-'}</dd>
+          {#each diagnostics as [label, value]}
+            <dt>{label}</dt><dd class:attention={label === '内存不足' || value === 'unhealthy' || (label === '退出码' && value !== '0')}>{value}</dd>
+          {/each}
           <dt>镜像</dt><dd class="docker-detail-mono">{containerField(detail, 'Image') || '-'}</dd>
           <dt>ID</dt><dd class="docker-detail-mono">{containerField(detail, 'ID') || containerId}</dd>
           <dt>创建时间</dt><dd>{formatContainerCreated(containerField(detail, 'Created'))}</dd>
@@ -293,14 +339,20 @@
           </dl>
         </details>
 
-        <details class="docker-fold">
+        <details class="docker-fold" on:toggle={event => { if (!event.currentTarget.open) revealEnv = false; }}>
           <summary>环境变量（{envList.length}）</summary>
           {#if envList.length === 0}
             <p class="docker-detail-muted">无环境变量</p>
           {:else}
+            <div class="detail-tools">
+              <input type="search" aria-label="筛选变量名" placeholder="筛选变量名" bind:value={envSearch}/>
+              <label><input type="checkbox" bind:checked={revealEnv}/> 显示值</label>
+            </div>
             <ul class="docker-detail-list">
-              {#each envList as item}
+              {#each visibleEnv as item}
                 <li class="docker-detail-mono">{item}</li>
+              {:else}
+                <li>没有匹配的变量</li>
               {/each}
             </ul>
           {/if}
@@ -322,15 +374,37 @@
           <input type="checkbox" checked={follow} on:change={toggleFollow} />
           跟流
         </label>
+        {#if follow}
+          <button type="button" class="docker-logs-btn" on:click={toggleSnapshot}>{snapshot == null ? '暂停显示' : '恢复实时'}</button>
+        {:else}
+          <button type="button" class="docker-logs-btn" disabled={logLoading} on:click={loadLogs}>刷新日志</button>
+        {/if}
         <button type="button" class="docker-logs-btn" on:click={clearLogs}>清空</button>
-        <button type="button" class="docker-logs-btn" disabled={!logText} on:click={copyLogs}>
-          {copied ? '已复制' : '复制'}
+        <button type="button" class="docker-logs-btn" disabled={!filtered.text} on:click={copyLogs}>
+          {copied ? '已复制' : filtered.count == null ? '复制' : context ? '复制含上下文' : '复制匹配行'}
         </button>
+      </div>
+      <div class="docker-logs-bar">
+        <input class="docker-logs-select log-search" type="search" placeholder="搜索日志内容" aria-label="搜索日志内容" bind:value={logQuery} />
+        <select class="docker-logs-select" aria-label="日志级别" bind:value={level}>
+          <option value="">全部级别</option><option value="error">错误 / 异常</option>
+          <option value="warn">警告</option><option value="info">信息</option><option value="debug">调试</option>
+        </select>
+        <label class="docker-logs-field"><input type="checkbox" bind:checked={matchCase} />区分大小写</label>
+        <select class="docker-logs-select" aria-label="日志上下文" bind:value={context} disabled={!level && !logQuery.trim()}>
+          <option value={0}>仅匹配行</option>
+          {#each [1,3,5,10] as n}<option value={n}>前后 {n} 行</option>{/each}
+        </select>
+        {#if filtered.count != null}
+          <span class="docker-detail-muted">匹配 {filtered.count} 行</span>
+          <button class="docker-logs-btn" on:click={() => { level = logQuery = ''; context = 0; matchCase = false; }}>重置筛选</button>
+        {/if}
+        {#if snapshot != null}<span class="docker-detail-muted">显示已暂停，后台仍接收日志</span>{/if}
       </div>
       {#if logError}<div class="docker-detail-error docker-logs-error">{logError}</div>{/if}
       <div class="docker-logs-wrap">
-        <pre class="docker-logs-view" bind:this={logEl} on:scroll={onLogScroll}>{logText || (logLoading ? '加载中…' : follow ? '等待日志输出…' : '暂无日志')}</pre>
-        {#if !autoScroll}
+        <pre class="docker-logs-view" bind:this={logEl} on:scroll={onLogScroll}>{filtered.text || (displayedLog ? '没有匹配的日志行' : logLoading ? '加载中…' : follow ? '等待日志输出…' : '暂无日志')}</pre>
+        {#if !autoScroll && snapshot == null}
           <button type="button" class="docker-logs-resume" on:click={resumeAutoScroll}>已暂停滚动 · 回到底部</button>
         {/if}
       </div>
@@ -394,7 +468,11 @@
     font-family: var(--terminal-font-family);
   }
 
-  .docker-detail-exec {
+  .docker-detail-retry {
+    margin-top: 12px;
+  }
+
+  .docker-detail-exec, .docker-detail-retry {
     appearance: none;
     cursor: pointer;
     flex-shrink: 0;
@@ -408,7 +486,7 @@
     font-size: 12px;
   }
 
-  .docker-detail-exec:hover:not(:disabled) {
+  .docker-detail-exec:hover:not(:disabled), .docker-detail-retry:hover {
     background: var(--glass-bg-hover, rgba(127, 127, 127, 0.12));
   }
 
@@ -479,6 +557,9 @@
     padding: 12px;
   }
 
+  .detail-tools { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:8px 0 12px; }
+  .detail-tools input[type=search] { min-width:0; flex:1 1 120px; padding:5px 8px; background:var(--bg-input); color:inherit; border:1px solid var(--border-primary); border-radius:5px; }
+  .attention { color:var(--ops-alert); font-weight:600; }
   .docker-kv {
     display: grid;
     grid-template-columns: 72px 1fr;
@@ -578,6 +659,7 @@
     cursor: pointer;
   }
 
+  .log-search { flex:1 1 120px; min-width:0; height:28px; font-size:12px; }
   .docker-logs-select {
     font: inherit;
     padding: 2px 6px;

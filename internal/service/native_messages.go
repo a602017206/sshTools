@@ -52,12 +52,18 @@ type messageRecord struct {
 }
 
 func previewMessage(body []byte) messageRecord {
-	record := messageRecord{Bytes: len(body)}
+	record := messageRecord{Bytes: len(body), Binary: !utf8.Valid(body)}
 	if len(body) > maxPreviewBytes {
-		body = body[:maxPreviewBytes]
+		end := maxPreviewBytes
+		// 截断点可能位于多字节字符内部，文本预览退回到完整字符边界。
+		if !record.Binary {
+			for !utf8.RuneStart(body[end]) {
+				end--
+			}
+		}
+		body = body[:end]
 		record.Truncated = true
 	}
-	record.Binary = !utf8.Valid(body)
 	if record.Binary {
 		record.Value = base64.StdEncoding.EncodeToString(body)
 	} else {

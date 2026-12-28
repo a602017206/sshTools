@@ -17,6 +17,7 @@ type Config struct {
 
 type ContainerSummary struct {
 	ID      string
+	FullID  string // 用于请求，ID 保留为列表展示用的短标识。
 	Name    string
 	Image   string
 	Status  string
@@ -27,18 +28,28 @@ type ContainerSummary struct {
 }
 
 type ContainerDetail struct {
-	ID          string
-	Name        string
-	Image       string
-	State       string
-	Status      string
-	Ports       string
-	NetworkMode string
-	Created     int64
-	Mounts      []string
-	Env         []string
-	Cmd         []string
-	Entrypoint  []string
+	ID            string
+	Name          string
+	Image         string
+	State         string
+	Status        string
+	Ports         string
+	RestartCount  int
+	Health        string
+	ExitCode      int
+	OOMKilled     bool
+	StateError    string
+	StartedAt     string
+	FinishedAt    string
+	RestartPolicy string
+	MemoryLimit   int64
+	NanoCPUs      int64
+	NetworkMode   string
+	Created       int64
+	Mounts        []string
+	Env           []string
+	Cmd           []string
+	Entrypoint    []string
 }
 
 type ImageSummary struct {

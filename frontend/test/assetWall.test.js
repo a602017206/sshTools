@@ -152,3 +152,13 @@ test('状态文案齐全', () => {
   assert.equal(stateLabel(ASSET_STATE_OFFLINE), '离线');
   assert.equal(stateLabel('whatever'), '未探测');
 });
+
+test('经跳板机的资产忽略旧直连结果，只根据真实会话更新状态', () => {
+  const asset = { id: 'indirect', type: 'ssh', metadata: { jump_connection_id: 'gateway' } };
+  const probes = new Map([['indirect', { reachable: false, error: '旧直连失败' }]]);
+  const [idle] = buildAssetCards([asset], [], probes);
+  assert.equal(idle.state, ASSET_STATE_UNKNOWN);
+  assert.equal(idle.probeError, '');
+  const [online] = buildAssetCards([asset], [{ connection: asset, connected: true, sessionId: 'active' }], probes);
+  assert.equal(online.state, ASSET_STATE_CONNECTED);
+});

@@ -41,17 +41,17 @@ func nativeToolSpecs() []ToolSpec {
 	queryParams := json.RawMessage(`{"type":"object","properties":{"parent":{"type":"string"},"name":{"type":"string"},"query":{"type":"string"}},"required":["query"]}`)
 	mutationParams := json.RawMessage(`{"type":"object","properties":{"operation":{"type":"string"},"parent":{"type":"string"},"name":{"type":"string"},"payload":{"type":"string"},"summary":{"type":"string"}},"required":["operation"]}`)
 	return []ToolSpec{
-		{Name: "list_resources", Description: "列出当前原生数据源的一级资源（如 Redis 逻辑库、ES 索引、Kafka Topic）", Parameters: empty},
+		{Name: "list_resources", Description: "列出当前数据源的一级资源", Parameters: empty},
 		{Name: "list_child_resources", Description: "列出指定父资源下的子资源；未传 parent 时使用当前打开的父对象", Parameters: childParams},
 		{Name: "describe_resource", Description: "读取当前或指定资源的只读详情；未传 name 时使用当前打开的对象", Parameters: describeParams},
-		{Name: "execute_native_query", Description: "执行只读原生查询：Redis CLI（只读命令）或 Elasticsearch DSL/_search/Dev Tools GET；结果有条数与字节上限", Parameters: queryParams},
-		{Name: "propose_native_mutation", Description: "提出写入/删除变更意图，不直接执行；前端会展示确认卡片。operation 如 save/create_key/delete/delete_keys/index_document/delete_document/create_index/delete_index", Parameters: mutationParams},
+		{Name: "execute_native_query", Description: "按当前数据源的查询格式执行只读查询，不得发起写入或消息消费", Parameters: queryParams},
+		{Name: "propose_native_mutation", Description: "提出写入/删除变更意图，不直接执行；前端会展示确认卡片。operation 必须与当前数据源匹配", Parameters: mutationParams},
 	}
 }
 
 func IsNativeDBType(dbType string) bool {
 	switch strings.ToLower(strings.TrimSpace(dbType)) {
-	case "redis", "mongodb", "elasticsearch", "opensearch", "memcached", "cassandra", "couchbase", "influxdb", "neo4j", "kafka", "rocketmq", "rabbitmq":
+	case "redis", "keydb", "valkey", "mongodb", "elasticsearch", "opensearch", "memcached", "cassandra", "couchbase", "influxdb", "neo4j", "kafka", "rocketmq", "rabbitmq":
 		return true
 	default:
 		return false
@@ -284,8 +284,9 @@ func (s *Service) executeNativeQuery(req ChatRequest, arguments string) (string,
 	if query == "" {
 		return "未指定查询", "工具失败"
 	}
-	// Force Redis CLI into readonly for AI tool path.
-	if IsNativeDBType(req.DBType) && strings.EqualFold(req.DBType, "redis") {
+	// 所有 Redis 协议连接都走同一个只读命令入口。
+	switch strings.ToLower(strings.TrimSpace(req.DBType)) {
+	case "redis", "keydb", "valkey":
 		if strings.HasPrefix(query, "{") {
 			var envelope map[string]any
 			if err := json.Unmarshal([]byte(query), &envelope); err == nil {

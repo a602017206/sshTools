@@ -1,6 +1,8 @@
 package ssh
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +29,7 @@ type FileInfo struct {
 
 // TransferProgress represents transfer progress for frontend_old
 type TransferProgress struct {
+	ResumedAt  int64   `json:"resumed_at,omitempty"`
 	TransferID string  `json:"transfer_id"`
 	SessionID  string  `json:"session_id"`
 	Filename   string  `json:"filename"`
@@ -53,7 +56,7 @@ func NewSFTPClient(sshClient *Client) (*SFTPClient, error) {
 	}
 
 	// Create SFTP client from SSH connection
-	sftpClient, err := sftp.NewClient(sshClient.client)
+	sftpClient, err := sftp.NewClient(sshClient.client, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(16))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create SFTP client: %w", err)
 	}
@@ -158,6 +161,13 @@ func (sc *SFTPClient) GetFileInfo(filePath string) (*FileInfo, error) {
 
 // UploadFile uploads a file from local to remote with progress tracking
 func (sc *SFTPClient) UploadFile(localPath, remotePath string, progressCb func(TransferProgress)) error {
+	return sc.UploadFileContext(context.Background(), localPath, remotePath, progressCb)
+}
+
+func (sc *SFTPClient) UploadFileContext(ctx context.Context, localPath, remotePath string, progressCb func(TransferProgress)) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	localFile, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("failed to open local file: %w", err)
@@ -170,33 +180,80 @@ func (sc *SFTPClient) UploadFile(localPath, remotePath string, progressCb func(T
 	}
 	totalBytes := stat.Size()
 
-	sc.mu.Lock()
 	remotePath = normalizePath(remotePath)
-	if info, err := sc.client.Stat(remotePath); err == nil {
-		if info.IsDir() {
-			sc.mu.Unlock()
-			return fmt.Errorf("remote path is a directory: %s", remotePath)
-		}
-		if err := sc.client.Remove(remotePath); err != nil {
-			sc.mu.Unlock()
-			return fmt.Errorf("failed to replace remote file: %w", err)
-		}
+	info, err := sc.client.Lstat(remotePath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("检查远端文件失败: %w", err)
 	}
-	remoteFile, err := sc.client.Create(remotePath)
-	sc.mu.Unlock()
+	if info != nil && info.IsDir() {
+		return fmt.Errorf("remote path is a directory: %s", remotePath)
+	}
+	state, err := sc.checkpoint("upload", localPath, remotePath, stat)
+	if err != nil {
+		return err
+	}
+	defer state.unlock()
+	tmp, err := sc.uploadPart(state, remotePath)
+	if err != nil {
+		return err
+	}
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if state.Offset > 0 {
+		flags = os.O_RDWR
+	}
+	remoteFile, err := sc.client.OpenFile(tmp, flags)
 	if err != nil {
 		return fmt.Errorf("failed to create remote file: %w", err)
 	}
-	defer remoteFile.Close()
-
-	return sc.streamWithProgress(localFile, remoteFile, totalBytes, progressCb)
+	if err := state.restore(ctx, localFile, remoteFile, true); err != nil {
+		remoteFile.Close()
+		if errors.Is(err, errStalePart) || errors.Is(context.Cause(ctx), context.Canceled) {
+			_ = sc.client.Remove(tmp)
+			_ = os.Remove(state.file)
+		}
+		return err
+	}
+	defer state.finish(ctx, &result, tmp, true, func() error { return sc.client.Remove(tmp) })
+	if info != nil && info.Mode().IsRegular() {
+		if err := remoteFile.Chmod(info.Mode().Perm()); err != nil {
+			remoteFile.Close()
+			return fmt.Errorf("保留远端权限失败: %w", err)
+		}
+	}
+	return streamTransfer(ctx, state, localFile, remoteFile, totalBytes, progressCb, func() error {
+		if info == nil {
+			return sc.client.Rename(tmp, remotePath)
+		}
+		if _, ok := sc.client.HasExtension("posix-rename@openssh.com"); ok {
+			return sc.client.PosixRename(tmp, remotePath)
+		}
+		// 无原子覆盖扩展时，保留原件直至新文件提交成功。
+		backup := tmp + ".old"
+		if err := sc.client.Rename(remotePath, backup); err != nil {
+			return err
+		}
+		if err := sc.client.Rename(tmp, remotePath); err != nil {
+			if restore := sc.client.Rename(backup, remotePath); restore != nil {
+				return fmt.Errorf("替换失败，原文件保留在 %s: %v: %w", backup, restore, err)
+			}
+			return err
+		}
+		if err := sc.client.Remove(backup); err != nil {
+			return fmt.Errorf("已上传，未能移除备份 %s: %w", backup, err)
+		}
+		return nil
+	})
 }
 
 // DownloadFile downloads a file from remote to local with progress tracking
 func (sc *SFTPClient) DownloadFile(remotePath, localPath string, progressCb func(TransferProgress)) error {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
+	return sc.DownloadFileContext(context.Background(), remotePath, localPath, progressCb)
+}
 
+func (sc *SFTPClient) DownloadFileContext(ctx context.Context, remotePath, localPath string, progressCb func(TransferProgress)) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	remotePath = normalizePath(remotePath)
 
 	// Open remote file
@@ -213,26 +270,77 @@ func (sc *SFTPClient) DownloadFile(remotePath, localPath string, progressCb func
 	}
 	totalBytes := stat.Size()
 
-	// Create local file
-	localFile, err := os.Create(localPath)
+	// 在同目录暂存，取消和断线不截断原文件。
+	state, err := sc.checkpoint("download", localPath, remotePath, stat)
+	if err != nil {
+		return err
+	}
+	defer state.unlock()
+	tmp := filepath.Join(filepath.Dir(localPath), state.name("download"))
+	flags := os.O_CREATE | os.O_EXCL | os.O_RDWR
+	if state.Offset > 0 {
+		info, err := os.Lstat(tmp)
+		if os.IsNotExist(err) {
+			_ = os.Remove(state.file)
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("本地断点文件不可用")
+		}
+		flags = os.O_RDWR
+	}
+	localFile, err := os.OpenFile(tmp, flags, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to create local file: %w", err)
 	}
-	defer localFile.Close()
-
-	// Stream file with progress tracking
-	return sc.streamWithProgress(remoteFile, localFile, totalBytes, progressCb)
+	if err := state.restore(ctx, localFile, remoteFile, false); err != nil {
+		localFile.Close()
+		if errors.Is(err, errStalePart) || errors.Is(context.Cause(ctx), context.Canceled) {
+			_ = os.Remove(tmp)
+			_ = os.Remove(state.file)
+		}
+		return err
+	}
+	defer state.finish(ctx, &result, tmp, false, func() error { return os.Remove(tmp) })
+	return streamTransfer(ctx, state, remoteFile, localFile, totalBytes, progressCb, func() error {
+		return os.Rename(tmp, localPath)
+	})
 }
 
-// streamWithProgress streams data from reader to writer with progress tracking
-func (sc *SFTPClient) streamWithProgress(reader io.Reader, writer io.Writer, totalBytes int64, progressCb func(TransferProgress)) error {
-	const bufferSize = 64 * 1024 // 64KB buffer
+// streamWithProgress 接管目标文件的关闭。远端可能在关闭时才报告写入错误，成功事件必须等到关闭后发送。
+func (sc *SFTPClient) streamWithProgress(reader io.Reader, writer io.WriteCloser, totalBytes int64, progressCb func(TransferProgress)) (result error) {
+	return streamTransfer(context.Background(), nil, reader, writer, totalBytes, progressCb, nil)
+}
+
+func streamTransfer(ctx context.Context, state *resumePoint, reader io.Reader, writer io.WriteCloser, totalBytes int64, progressCb func(TransferProgress), commit func() error) (result error) {
+	const bufferSize = 512 * 1024
 	buffer := make([]byte, bufferSize)
 
 	var bytesTransferred int64
-	var lastProgress int64
+	if state != nil {
+		bytesTransferred = state.Offset
+	}
+	start := bytesTransferred
+	if start > 0 && progressCb != nil {
+		progressCb(TransferProgress{ResumedAt: start, BytesSent: start, TotalBytes: totalBytes, Percentage: float64(start) * 100 / float64(totalBytes), Status: "running"})
+	}
+	lastProgress := start
 	var lastTime time.Time = time.Now()
 	var speed int64
+	defer func() {
+		if err := writer.Close(); result == nil && err != nil {
+			result = fmt.Errorf("close destination: %w", err)
+		}
+		if result == nil {
+			result = ctx.Err()
+		}
+		if result == nil && commit != nil {
+			result = commit()
+		}
+		if result == nil && progressCb != nil {
+			progressCb(TransferProgress{ResumedAt: start, BytesSent: bytesTransferred, TotalBytes: bytesTransferred,
+				Percentage: 100, Speed: speed, Status: "completed"})
+		}
+	}()
 
 	// Throttle progress updates: emit every 1MB or 5% (whichever is smaller)
 	progressThreshold := min(1024*1024, int64(float64(totalBytes)*0.05))
@@ -241,14 +349,27 @@ func (sc *SFTPClient) streamWithProgress(reader io.Reader, writer io.Writer, tot
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n, err := reader.Read(buffer)
 		if n > 0 {
-			_, writeErr := writer.Write(buffer[:n])
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			written, writeErr := writer.Write(buffer[:n])
 			if writeErr != nil {
 				return fmt.Errorf("write error: %w", writeErr)
 			}
 
+			if written != n {
+				return fmt.Errorf("write error: %w", io.ErrShortWrite)
+			}
 			bytesTransferred += int64(n)
+			if state != nil {
+				state.Offset = bytesTransferred
+				state.digest.Write(buffer[:n])
+			}
 
 			// Emit progress if threshold reached
 			if bytesTransferred-lastProgress >= progressThreshold || bytesTransferred == totalBytes {
@@ -259,9 +380,13 @@ func (sc *SFTPClient) streamWithProgress(reader io.Reader, writer io.Writer, tot
 				}
 
 				if progressCb != nil {
-					percentage := float64(bytesTransferred) / float64(totalBytes) * 100
+					// 部分动态文件报告零长度，追加中的日志也可能超过初始长度。
+					percentage := 0.0
+					if totalBytes > 0 {
+						percentage = float64(min(bytesTransferred, totalBytes)) / float64(totalBytes) * 100
+					}
 					progressCb(TransferProgress{
-						BytesSent:  bytesTransferred,
+						ResumedAt: start, BytesSent: bytesTransferred,
 						TotalBytes: totalBytes,
 						Percentage: percentage,
 						Speed:      speed,
@@ -275,15 +400,8 @@ func (sc *SFTPClient) streamWithProgress(reader io.Reader, writer io.Writer, tot
 		}
 
 		if err == io.EOF {
-			// Final progress update
-			if progressCb != nil {
-				progressCb(TransferProgress{
-					BytesSent:  bytesTransferred,
-					TotalBytes: totalBytes,
-					Percentage: 100.0,
-					Speed:      speed,
-					Status:     "completed",
-				})
+			if bytesTransferred < totalBytes {
+				return fmt.Errorf("只传输了 %d / %d 字节: %w", bytesTransferred, totalBytes, io.ErrUnexpectedEOF)
 			}
 			break
 		}

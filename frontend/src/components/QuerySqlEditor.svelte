@@ -1,4 +1,5 @@
 <script>
+  import EditorPane from './ui/EditorPane.svelte';
   import { onMount } from 'svelte';
   import { minimalSetup } from 'codemirror';
   import { EditorState, Prec } from '@codemirror/state';
@@ -126,11 +127,13 @@
   }
 </script>
 
-<div class="sql-editor" bind:this={host}></div>
+<EditorPane layoutKey={tableName ? 'tableSql' : 'querySql'} label="SQL 编辑器" height="clamp(150px, 29vh, 360px)" min={100} reserve={340}>
+  <div class="sql-editor" bind:this={host}></div>
+</EditorPane>
 {#if formatError}<p role="alert">{formatError}</p>{/if}
 
 <style>
-  .sql-editor { height: clamp(150px, 29vh, 360px); min-height: 100px; resize: vertical; overflow: hidden; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-input); }
+  .sql-editor { height: 100%; overflow: hidden; border: 1px solid var(--border-primary); border-radius: 4px; background: var(--bg-input); }
   .sql-editor:focus-within { border-color: var(--accent-hover); }
   .sql-editor :global(.cm-editor) { height: 100%; color: var(--text-primary); outline: none; }
   .sql-editor :global(.cm-scroller) { font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; }

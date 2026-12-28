@@ -276,7 +276,9 @@
     const resolved = settings
       ? resolveTerminalThemeFromSettings(settings)
       : (typeof document !== 'undefined' && document.documentElement.dataset.terminalTheme) || 'dark';
-    return getXtermTheme(resolved);
+    // 默认底色由工作区统一合成。保留 RGB 供 xterm 绘制反色字符。
+    const theme = getXtermTheme(resolved);
+    return { ...theme, background: theme.background + '00' };
   }
 
   function applyTerminalXtermTheme(settings) {
@@ -1011,6 +1013,19 @@
     }
   }
 
+  /** 仅向已就绪的普通终端填入单行草稿，不附加回车、不替换光标前已有的输入。 */
+  export function insertCommand(text) {
+    if (!terminal || terminal.buffer.active.type !== 'normal' || !text || /[\x00-\x1f\x7f]/.test(text)) return false;
+    handleOutgoingInput(text);
+    clearSuggestOverlay();
+    return true;
+  }
+
+  /** 仅移动当前终端的滚动位置，不向远端发送控制字符。 */
+  export function scrollToBottom() {
+    terminal?.scrollToBottom();
+  }
+
   export function clear() {
     if (terminal) {
       terminal.clear();
@@ -1171,7 +1186,7 @@
   .terminal-container {
     width: 100%;
     height: 100%;
-    background-color: var(--ops-terminal-bg);
+    background-color: transparent;
   }
 
   .terminal-container.ops-terminal-canvas {

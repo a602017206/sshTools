@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,8 +117,54 @@ type fakeRedisNativeClient struct {
 	keyspace   map[int]int
 	pages      []redisScanPage
 	keyDetails NativeResourceDetails
+	types      map[string]string
+	typeCalls  int
 	scanCalls  int
 	closed     bool
+}
+
+func (c *fakeRedisNativeClient) KeyTypes(_ context.Context, _ []string) map[string]string {
+	c.typeCalls++
+	return c.types
+}
+
+func TestRedisPageIncludesTypesWithoutReadingKeyValues(t *testing.T) {
+	c := &fakeRedisNativeClient{
+		pages: []redisScanPage{{keys: []string{"a", "b", "gone", "unknown", " a "}, cursor: 500}, {cursor: 0}},
+		types: map[string]string{"a": "ReJSON-RL", "b": "string", "gone": "none", " a ": "hash"},
+	}
+	session := redisNativeSession{client: c}
+	ctx := context.Background()
+	page, err := session.ListSecondaryResourcesPage(ctx, "0", "*", "0", 200)
+	if err != nil || !page.HasMore || page.NextCursor != "500" || len(page.Items) != 4 {
+		t.Fatalf("page = %+v, err=%v", page, err)
+	}
+	want := map[string]string{"a": "json", "b": "string", "unknown": "unknown", " a ": "hash"}
+	for _, item := range page.Items {
+		if item.Kind != NativeResourceKindKey || want[item.Name] != item.KeyType {
+			t.Fatal(item)
+		}
+	}
+	last, err := session.ListSecondaryResourcesPage(ctx, "0", "*", page.NextCursor, 200)
+	if err != nil || last.HasMore || len(last.Items) != 0 || c.typeCalls != 1 {
+		t.Fatalf("last = %+v, type calls=%d", last, c.typeCalls)
+	}
+}
+
+func (c *fakeRedisNativeClient) StreamQuery(_ context.Context, name string, query redisQueryEnvelope) (NativeQueryResult, error) {
+	return NativeQueryResult{Summary: name, Content: query.Type}, nil
+}
+
+func (c *fakeRedisNativeClient) ChangeStream(_ context.Context, name, payload string) (NativeMutationResult, error) {
+	return NativeMutationResult{Summary: name, Content: payload}, nil
+}
+
+func (c *fakeRedisNativeClient) CollectionPage(_ context.Context, name string, query redisQueryEnvelope) (NativeQueryResult, error) {
+	return NativeQueryResult{Summary: name, Content: query.Search}, nil
+}
+
+func (c *fakeRedisNativeClient) ChangeCollection(_ context.Context, name, payload string) (NativeMutationResult, error) {
+	return NativeMutationResult{Summary: name, Content: payload}, nil
 }
 
 func (c *fakeRedisNativeClient) DescribeKey(context.Context, string) (NativeResourceDetails, error) {
@@ -128,7 +175,7 @@ func (c *fakeRedisNativeClient) SetKey(context.Context, string, string) (NativeM
 	return NativeMutationResult{Summary: "saved"}, nil
 }
 
-func (c *fakeRedisNativeClient) SaveKeyValue(context.Context, string, string) (NativeMutationResult, error) {
+func (c *fakeRedisNativeClient) SaveKeyValue(context.Context, string, string, bool) (NativeMutationResult, error) {
 	return NativeMutationResult{Summary: "saved"}, nil
 }
 
@@ -190,4 +237,31 @@ func equalStrings(got, want []string) bool {
 		}
 	}
 	return true
+}
+
+func TestRedisJSONPreviewAndSave(t *testing.T) {
+	for _, test := range []struct {
+		kind, value string
+		truncated   bool
+	}{
+		{"string", strings.Repeat("a", 4097), true},
+		{"string", `{"v":"` + strings.Repeat("a", 5000) + `"}`, false},
+		{"string", `{"v":"` + strings.Repeat("a", 256<<10) + `"}`, true},
+		{"json", `"` + strings.Repeat("a", 256<<10) + `"`, true},
+		{"json", `{"n":9223372036854775807}`, false},
+	} {
+		data := map[string]any{}
+		setRedisStringPreview(data, test.kind, test.value)
+		if data["length"] != len(test.value) || (data["truncated"] == true) != test.truncated ||
+			(data["value"] != test.value) != test.truncated {
+			t.Fatalf("unexpected preview of %d bytes of %s", len(test.value), test.kind)
+		}
+	}
+	if _, err := parseRedisSavePayload(`{"type":"json","value":"{"}`); err == nil {
+		t.Fatal("invalid native JSON accepted")
+	}
+	parsed, err := parseRedisSavePayload(`{"type":"json","value":"{\"id\":9223372036854775807}"}`)
+	if err != nil || parsed.Value != `{"id":9223372036854775807}` {
+		t.Fatalf("JSON changed during decoding: %v, %v", parsed, err)
+	}
 }

@@ -41,7 +41,11 @@ public class MetadataServiceImpl extends QueryServiceImpl {
                         ? metaData.getFunctions(emptyToNull(request.getCatalog()), emptyToNull(request.getSchema()), null)
                         : metaData.getProcedures(emptyToNull(request.getCatalog()), emptyToNull(request.getSchema()), null)) {
                     String nameColumn = request.getFunctions() ? "FUNCTION_NAME" : "PROCEDURE_NAME";
-                    while (routines.next()) builder.addRoutines(routines.getString(nameColumn));
+                    String schemaColumn = request.getFunctions() ? "FUNCTION_SCHEM" : "PROCEDURE_SCHEM";
+                    while (routines.next()) {
+                        if (!request.getSchema().isBlank() && !request.getSchema().equals(routines.getString(schemaColumn))) continue;
+                        builder.addRoutines(routines.getString(nameColumn));
+                    }
                 }
                 return builder.build();
             });
@@ -100,6 +104,8 @@ public class MetadataServiceImpl extends QueryServiceImpl {
                                 ? new String[]{"TABLE", "SYSTEM TABLE"}
                                 : request.getTypesList().toArray(new String[0]))) {
                     while (tables.next()) {
+                        // schemaPattern 中的 _ 和 % 是通配符，列表只能包含所选模式自己的对象。
+                        if (!request.getSchema().isBlank() && !request.getSchema().equals(tables.getString("TABLE_SCHEM"))) continue;
                         builder.addTables(tables.getString("TABLE_NAME"));
                     }
                 }

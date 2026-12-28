@@ -24,21 +24,10 @@ class ApiClient {
       ),
     );
 
-    // Configure HTTP client adapter to bypass proxy for localhost
-    // This fixes issues when system has a proxy configured (e.g., 127.0.0.1:7890)
-    (_dio.httpClientAdapter as DefaultHttpClientAdapter).onHttpClientCreate =
-        (client) {
-      client.findProxy = (uri) {
-        // Always bypass proxy for localhost and 127.0.0.1
-        if (uri.host == 'localhost' || uri.host == '127.0.0.1') {
-          return 'DIRECT';
-        }
-        // For other hosts, use DIRECT (no proxy) as well
-        // Can be changed to use system proxy if needed
-        return 'DIRECT';
-      };
-      return client;
-    };
+    // 保持原有的直连策略，避免本地 Go 服务被系统代理接管。
+    _dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () => HttpClient()..findProxy = (_) => 'DIRECT',
+    );
 
     // Add interceptors
     _dio.interceptors.add(
@@ -173,24 +162,24 @@ abstract class ApiClientException implements Exception {
 
 class ApiException extends ApiClientException {
   final int statusCode;
-  ApiException(this.statusCode, String message) : super(message);
+  ApiException(this.statusCode, super.message);
 
   @override
   String toString() => '[$statusCode] $message';
 }
 
 class TimeoutException extends ApiClientException {
-  TimeoutException(String message) : super(message);
+  TimeoutException(super.message);
 }
 
 class ConnectionException extends ApiClientException {
-  ConnectionException(String message) : super(message);
+  ConnectionException(super.message);
 }
 
 class RequestCancelledException extends ApiClientException {
-  RequestCancelledException(String message) : super(message);
+  RequestCancelledException(super.message);
 }
 
 class UnknownException extends ApiClientException {
-  UnknownException(String message) : super(message);
+  UnknownException(super.message);
 }

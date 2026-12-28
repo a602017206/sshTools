@@ -79,6 +79,8 @@
       <circle cx="12" cy="12" r="4.8" fill="#fff"/>
       <circle cx="12" cy="12" r="2.2" fill="#e60012"/>
     </svg>
+  {:else if ['keydb', 'valkey', 'opensearch'].includes(icon)}
+    <span class="product-badge" style:background={icon === 'opensearch' ? '#155fa0' : '#177a69'} style:font-size={size * 0.51 + 'px'}>{icon === 'keydb' ? 'K' : icon === 'valkey' ? 'V' : 'OS'}</span>
   {:else if icon === 'redis'}
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path fill="#a41e11" d="M4.5 14.8 12 18.8l7.5-4V10L12 14l-7.5-4v4.8z"/>

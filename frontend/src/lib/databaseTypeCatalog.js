@@ -24,6 +24,7 @@ const CATEGORY_BY_TYPE = {
   mongodb: 'document_cache_search',
   redis: 'document_cache_search',
   keydb: 'document_cache_search',
+  valkey: 'document_cache_search',
   memcached: 'document_cache_search',
   elasticsearch: 'document_cache_search',
   opensearch: 'document_cache_search',

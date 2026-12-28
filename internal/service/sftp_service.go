@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,7 @@ type SFTPService struct {
 	sessionManager  *ssh.SessionManager
 	transferManager *ssh.TransferManager
 	uploadGates     sync.Map
+	paused          sync.Map
 }
 
 // NewSFTPService creates a new SFTP service
@@ -110,13 +112,13 @@ func (s *SFTPService) startFileUpload(sessionID string, sftpClient *ssh.SFTPClie
 			}
 		}
 
-		err := sftpClient.UploadFile(localPath, remoteFilePath, progressCb)
+		err := sftpClient.UploadFileContext(transfer.Context(), localPath, remoteFilePath, progressCb)
 		if err != nil {
 			errorProgress := ssh.TransferProgress{
 				TransferID: transfer.ID,
 				SessionID:  sessionID,
 				Filename:   displayName,
-				Status:     "failed",
+				Status:     transferErrorStatus(err),
 				Error:      err.Error(),
 			}
 			s.transferManager.UpdateProgress(transfer.ID, errorProgress)
@@ -154,6 +156,10 @@ func (s *SFTPService) UploadItems(sessionID, remotePath string, items []LocalUpl
 		return nil, fmt.Errorf("failed to get SFTP client: %w", err)
 	}
 
+	return s.queueUpload(sessionID, remotePath, items, sftpClient, progressCallback)
+}
+
+func (s *SFTPService) queueUpload(sessionID, remotePath string, items []LocalUploadItem, sftpClient *ssh.SFTPClient, progressCallback ProgressCallback) ([]string, error) {
 	_, files := partitionLocalUploadItems(items)
 	paths := make([]string, 0, len(files))
 	for _, file := range files {
@@ -201,7 +207,8 @@ func (s *SFTPService) runItemUpload(
 
 	label := UploadBatchLabel(rels)
 	currentName := label
-	var completedBytes int64
+	var completedBytes, resumedAt int64
+	next := 0
 	emit := func(name string, sent int64, speed int64, status, errMsg string) {
 		if name == "" {
 			name = currentName
@@ -213,6 +220,7 @@ func (s *SFTPService) runItemUpload(
 		}
 		s.emitUpload(transfer, sessionID, progressCallback, ssh.TransferProgress{
 			Filename:   name,
+			ResumedAt:  resumedAt,
 			BytesSent:  sent,
 			TotalBytes: totalBytes,
 			Percentage: percentage,
@@ -238,12 +246,14 @@ func (s *SFTPService) runItemUpload(
 			}
 			currentName = name
 			fileSize := sizes[localPath]
-			uploadErr := sftpClient.UploadFile(localPath, remoteFile, func(progress ssh.TransferProgress) {
+			uploadErr := sftpClient.UploadFileContext(transfer.Context(), localPath, remoteFile, func(progress ssh.TransferProgress) {
+				resumedAt = progress.ResumedAt
 				emit(name, completedBytes+progress.BytesSent, progress.Speed, "running", "")
 			})
 			if uploadErr != nil {
 				return uploadErr
 			}
+			next++
 			completedBytes += fileSize
 			emit(name, completedBytes, 0, "running", "")
 			return nil
@@ -252,7 +262,16 @@ func (s *SFTPService) runItemUpload(
 	}, remotePath, items)
 
 	switch {
-	case errors.Is(err, errFolderUploadCancelled):
+	case err != nil && (errors.Is(err, ssh.ErrPaused) || errors.Is(context.Cause(transfer.Context()), ssh.ErrPaused)):
+		dirs, _ := partitionLocalUploadItems(items)
+		var part *ssh.PausedTransfer
+		sent := completedBytes
+		if errors.As(err, &part) {
+			sent += part.Offset
+		}
+		s.paused.Store(transfer.ID, resumeJob{part: part, identity: sftpClient.Identity(), remote: remotePath, items: append(dirs, files[next:]...)})
+		emit(currentName, sent, 0, "paused", err.Error())
+	case errors.Is(err, errFolderUploadCancelled), errors.Is(err, context.Canceled):
 		emit(currentName, completedBytes, 0, "cancelled", err.Error())
 	case err != nil:
 		emit(currentName, completedBytes, 0, "failed", err.Error())
@@ -286,6 +305,10 @@ func (s *SFTPService) DownloadFile(sessionID string, remotePath string, localPat
 		return "", fmt.Errorf("failed to get SFTP client: %w", err)
 	}
 
+	return s.queueDownload(sessionID, remotePath, localPath, sftpClient, progressCallback)
+}
+
+func (s *SFTPService) queueDownload(sessionID, remotePath, localPath string, sftpClient *ssh.SFTPClient, progressCallback ProgressCallback) (string, error) {
 	// Extract filename from remote path and append to local directory
 	remoteFilename := filepath.Base(remotePath)
 	localFilePath := filepath.Join(localPath, remoteFilename)
@@ -314,14 +337,25 @@ func (s *SFTPService) DownloadFile(sessionID string, remotePath string, localPat
 		}
 
 		// Perform download
-		err := sftpClient.DownloadFile(remotePath, localFilePath, progressCb)
-		if err != nil {
-			// Report error
+		err := sftpClient.DownloadFileContext(transfer.Context(), remotePath, localFilePath, progressCb)
+		if err != nil && (errors.Is(err, ssh.ErrPaused) || errors.Is(context.Cause(transfer.Context()), ssh.ErrPaused)) {
+			progress := transfer.GetProgress()
+			var part *ssh.PausedTransfer
+			if errors.As(err, &part) {
+				progress.BytesSent = part.Offset
+				progress.Percentage = transferPercentage(part.Offset, progress.TotalBytes)
+			}
+			s.paused.Store(transfer.ID, resumeJob{part: part, identity: sftpClient.Identity(), remote: remotePath, local: localPath})
+			progress.Status = "paused"
+			progress.Speed = 0
+			progress.Error = err.Error()
+			progressCb(progress)
+		} else if err != nil {
 			errorProgress := ssh.TransferProgress{
 				TransferID: transfer.ID,
 				SessionID:  sessionID,
 				Filename:   remoteFilename,
-				Status:     "failed",
+				Status:     transferErrorStatus(err),
 				Error:      err.Error(),
 			}
 			s.transferManager.UpdateProgress(transfer.ID, errorProgress)
@@ -447,6 +481,66 @@ func (s *SFTPService) ChmodFile(sessionID string, path string, mode string) erro
 	}
 
 	return sftpClient.ChmodFile(path, mode)
+}
+
+func transferErrorStatus(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "cancelled"
+	}
+	return "failed"
+}
+
+type resumeJob struct {
+	part                    *ssh.PausedTransfer
+	identity, remote, local string
+	items                   []LocalUploadItem
+}
+
+func (s *SFTPService) PauseTransfer(id string) error { return s.transferManager.PauseTransfer(id) }
+
+// 只使用已校验过的同一路由和账号，校验后沿用该客户端，避免会话切换时误传。
+func (s *SFTPService) ResumeTransfer(id, sessionID string, cb ProgressCallback) (string, error) {
+	return s.resolvePaused(id, sessionID, cb, false)
+}
+
+func (s *SFTPService) DiscardPausedTransfer(id, sessionID string) error {
+	_, err := s.resolvePaused(id, sessionID, nil, true)
+	return err
+}
+func (s *SFTPService) resolvePaused(id, sessionID string, cb ProgressCallback, discard bool) (string, error) {
+	value, ok := s.paused.Load(id)
+	if !ok {
+		return "", errors.New("没有可继续的传输")
+	}
+	job := value.(resumeJob)
+	client, err := s.sessionManager.GetOrCreateSFTPClient(sessionID)
+	if err != nil || job.identity == "" || client.Identity() != job.identity {
+		return "", errors.New("请先切换到原 SSH 连接并确认已登录")
+	}
+	if !discard {
+		if err = job.part.CheckPausedFile(); err != nil {
+			return "", err
+		}
+	}
+	if _, ok = s.paused.LoadAndDelete(id); !ok {
+		return "", errors.New("任务已继续")
+	}
+	var transferID string
+	if discard {
+		err = job.part.Discard(client)
+	} else if job.items != nil {
+		var ids []string
+		ids, err = s.queueUpload(sessionID, job.remote, job.items, client, cb)
+		if err == nil {
+			transferID = ids[0]
+		}
+	} else {
+		transferID, err = s.queueDownload(sessionID, job.remote, job.local, client, cb)
+	}
+	if err != nil {
+		s.paused.Store(id, job)
+	}
+	return transferID, err
 }
 
 // CancelTransfer cancels a file transfer

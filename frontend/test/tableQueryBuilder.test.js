@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildQualifiedTableName, buildTableBrowseSQL } from '../src/lib/tableQueryBuilder.js';
+import { buildQualifiedTableName, buildTableBrowseSQL, searchTableFields } from '../src/lib/tableQueryBuilder.js';
 
 const fromSQL = '`app`.`users`';
 
@@ -74,4 +74,31 @@ test('MySQL 限定表名仍使用 database.table', () => {
     buildQualifiedTableName({ databaseType: 'mysql', databaseName: 'app', schemaName: 'ignored', tableName: 'users' }),
     '`app`.`users`'
   );
+});
+
+test('字段搜索支持局部名称、字段说明及大小写，保留原列名和顺序', () => {
+  const columns = ['id_', 'application_id', 'Application_Type', 'app_state', '用户名称'];
+  const metadata = { app_state: { description: '应用状态' } };
+  assert.deepEqual(searchTableFields(columns, '  LICATion '), ['application_id', 'Application_Type']);
+  assert.deepEqual(searchTableFields(columns, '状态', metadata), ['app_state']);
+  assert.deepEqual(searchTableFields(columns, '名称'), ['用户名称']);
+  assert.deepEqual(searchTableFields(columns, '.*'), []);
+  assert.deepEqual(searchTableFields(columns, '  '), columns);
+  assert.deepEqual(searchTableFields([], 'id'), []);
+});
+
+test('PostgreSQL 和金仓的包含筛选支持整数主键，数值比较保留原类型', () => {
+  for (const databaseType of ['postgresql', 'kingbase']) {
+    const sql = buildTableBrowseSQL({
+      fromSQL: '"qa"."items"', databaseType,
+      filters: [
+        { field: 'id', operation: 'contains', value: '12' },
+        { field: 'x"y', operation: 'not_contains', value: "O'Neil" },
+        { field: 'id', operation: 'greater_than', value: '10' }
+      ]
+    });
+    assert.ok(sql.includes(`CAST("id" AS TEXT) LIKE '%12%'`));
+    assert.ok(sql.includes(`CAST("x""y" AS TEXT) NOT LIKE '%O''Neil%'`));
+    assert.ok(sql.includes(`AND "id" > '10'`));
+  }
 });

@@ -1,0 +1,36 @@
+package main
+
+import (
+	"context"
+	"os"
+	"strings"
+	"sync/atomic"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+// 每库先导入 CSV，导出后再选取刚写入的 JSON 做合并导入。
+var exportedJSON atomic.Pointer[string]
+
+// 只在临时副本中替代系统选路径这一步，文件解析、写盘和数据库操作保持原样。
+func qaOpen(_ context.Context, opts runtime.OpenDialogOptions) (string, error) {
+	if opts.Title == "选择 SQL 文件" {
+		return os.Getenv("HOME") + "/create.sql", nil
+	}
+	if path := exportedJSON.Swap(nil); path != nil {
+		return *path, nil
+	}
+	return os.Getenv("HOME") + "/input.csv", nil
+}
+
+func qaSave(_ context.Context, opts runtime.SaveDialogOptions) (string, error) {
+	file, err := os.CreateTemp(os.Getenv("HOME"), "output-*."+strings.TrimPrefix(opts.Filters[0].Pattern, "*."))
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	if strings.HasSuffix(path, ".json") {
+		exportedJSON.Store(&path)
+	}
+	return path, file.Close()
+}

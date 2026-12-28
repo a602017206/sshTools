@@ -28,6 +28,11 @@
   export let activeDomain = 'all';
 
   let searchTerm = '';
+  let collapsedTunnelGroups = new Set();
+  $: if (activeDomain === 'tunnel') {
+    searchTerm = '';
+    collapsedTunnelGroups = new Set();
+  }
   let expandedGroups = new Set(['生产环境', '开发环境']);
   let showExportMenu = false;
   let showDeleteConfirm = false;
@@ -490,6 +495,10 @@
 
   $: searchExpandedPaths = expandedGroupPathsForSearch(groupedFilteredAssets, searchTerm);
   $: visibleExpandedGroups = (() => {
+    if (activeDomain === 'tunnel') {
+      const paths = Object.keys(groupedFilteredAssets).flatMap(ancestorGroupPaths);
+      return new Set(paths.filter(path => searchTerm || !collapsedTunnelGroups.has(path)));
+    }
     if (!searchExpandedPaths.length) return expandedGroups;
     const next = new Set(expandedGroups);
     for (const path of searchExpandedPaths) next.add(path);
@@ -503,6 +512,13 @@
   }
 
   function toggleGroup(group) {
+    if (activeDomain === 'tunnel') {
+      const next = new Set(collapsedTunnelGroups);
+      if (next.has(group)) next.delete(group);
+      else next.add(group);
+      collapsedTunnelGroups = next;
+      return;
+    }
     const newExpanded = new Set(expandedGroups);
     if (newExpanded.has(group)) {
       newExpanded.delete(group);
@@ -551,8 +567,8 @@
   <div class="px-3 py-3 border-b" style="border-color: var(--border-primary);">
     <div class="flex items-center justify-between mb-2">
       <div>
-        <h2 class="text-sm font-semibold" style="color: var(--text-primary);">连接</h2>
-        <div class="text-[11px]" style="color: var(--text-secondary);">资产树</div>
+        <h2 class="text-sm font-semibold" style="color: var(--text-primary);">{activeDomain === 'tunnel' ? '隧道管理' : '连接'}</h2>
+        <div class="text-[11px]" style="color: var(--text-secondary);">{activeDomain === 'tunnel' ? '单击查看转发规则' : '资产树'}</div>
       </div>
       <div class="flex gap-1">
         <button
@@ -626,7 +642,7 @@
       </svg>
       <input
         type="text"
-        placeholder="搜索服务器..."
+        placeholder={activeDomain === 'tunnel' ? '搜索隧道名称或分组' : '搜索服务器...'}
         bind:value={searchTerm}
         class="ops-search w-full pl-8 pr-3 py-1.5 border rounded-md text-xs focus:outline-none focus-visible:ring-2 focus:border-transparent transition-all"
       />
@@ -677,7 +693,8 @@
         {@const asset = row.asset}
         <div style={`padding-left: ${treePad(row.depth)}`} class="mx-2">
           <div
-            on:dblclick={() => onConnect(asset)}
+            on:click={() => { if (asset.type === 'tunnel') onConnect(asset); }}
+            on:dblclick={() => { if (asset.type !== 'tunnel') onConnect(asset); }}
             on:contextmenu={(event) => openDbContextMenu(asset, event)}
             on:selectstart|preventDefault
             class="ops-asset-row group relative flex items-center gap-2 px-2.5 py-1.5 rounded-md cursor-pointer transition-all"
@@ -745,7 +762,7 @@
                 type="button"
                 class="p-1 hover:bg-green-100 dark:hover:bg-green-800 rounded"
                 on:click|stopPropagation={() => onConnect(asset)}
-                title="连接"
+                title={asset.type === 'tunnel' ? '管理隧道' : '连接'}
               >
                 <svg class="w-3 h-3 text-green-600 dark:text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />

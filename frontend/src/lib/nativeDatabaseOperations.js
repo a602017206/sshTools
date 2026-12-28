@@ -49,7 +49,15 @@ export function createRedisEditorState(content) {
 export function buildRedisSavePayload(state, ttlInput) {
   const payload = { type: state.type };
   switch (state.type) {
+    case 'json':
+      return JSON.stringify({ type: 'json', value: state.value });
     case 'string':
+      if (state.ttlSeconds != null) {
+        payload.existing = true;
+        if (state.ttlSeconds >= 0 && String(ttlInput) === String(state.ttlSeconds)) {
+          payload.keepTTL = true;
+        }
+      }
       payload.value = state.value ?? '';
       break;
     case 'hash':
@@ -74,7 +82,7 @@ export function buildRedisSavePayload(state, ttlInput) {
       throw new Error(`不支持的 Redis 类型: ${state.type}`);
   }
   const ttl = Number(ttlInput);
-  if (Number.isFinite(ttl) && ttl > 0) {
+  if (!payload.keepTTL && Number.isFinite(ttl) && ttl > 0) {
     payload.ttlSeconds = ttl;
   }
   return JSON.stringify(payload);
@@ -149,7 +157,7 @@ export function redisInspectorState(content) {
   const state = createRedisEditorState(content);
   return {
     type: state.type,
-    editable: ['string', 'hash', 'list', 'set', 'zset'].includes(state.type),
+    editable: ['string', 'json', 'hash', 'list', 'set', 'zset'].includes(state.type),
     value: state.value,
     ttlSeconds: state.ttlSeconds,
     truncated: state.truncated,
@@ -159,8 +167,12 @@ export function redisInspectorState(content) {
 
 export function canSaveRedisEditor(state) {
   if (!state) return false;
-  if (!['string', 'hash', 'list', 'set', 'zset'].includes(state.type)) return false;
-  return !state.truncated;
+  if (!['string', 'json', 'hash', 'list', 'set', 'zset'].includes(state.type)) return false;
+  if (state.truncated) return false;
+  if (state.type === 'json') {
+    try { JSON.parse(state.value); } catch { return false; }
+  }
+  return true;
 }
 
 export function buildElasticsearchDocumentPayload(id, document, operation = NATIVE_DB_OPERATIONS.ES_INDEX) {

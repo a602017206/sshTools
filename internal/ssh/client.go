@@ -6,19 +6,47 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	cryptossh "golang.org/x/crypto/ssh"
 )
 
 // sshDial is used by Connect; tests may stub slow dials.
-var sshDial = cryptossh.Dial
+var sshDial = dialWithHandshakeTimeout
+
+func dialWithHandshakeTimeout(network, addr string, config *cryptossh.ClientConfig) (*cryptossh.Client, error) {
+	conn, err := net.DialTimeout(network, addr, config.Timeout)
+	if err != nil {
+		return nil, err
+	}
+	if config.Timeout > 0 {
+		if err = conn.SetDeadline(time.Now().Add(config.Timeout)); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		defer conn.SetDeadline(time.Time{})
+	}
+	return handshake(conn, addr, config)
+}
+
+func handshake(conn net.Conn, addr string, config *cryptossh.ClientConfig) (*cryptossh.Client, error) {
+	cc, channels, requests, err := cryptossh.NewClientConn(conn, addr, config)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return cryptossh.NewClient(cc, channels, requests), nil
+}
 
 // Client represents an SSH client
 type Client struct {
-	config  *cryptossh.ClientConfig
-	client  *cryptossh.Client
-	address string
+	config   *cryptossh.ClientConfig
+	client   *cryptossh.Client
+	address  string
+	jump     *Client
+	route    []string
+	identity string
 }
 
 // Config holds SSH connection configuration
@@ -30,16 +58,41 @@ type Config struct {
 	KeyPath    string
 	Passphrase string // Passphrase for encrypted private keys
 	Timeout    time.Duration
+	Jump       *Config
+	HostKeys   *HostKeys
 }
 
-// NewClient creates a new SSH client
+const MaxJumps = 8
+
 func NewClient(cfg *Config) (*Client, error) {
+	return newClient(cfg, cfg.HostKeys, 0)
+}
+
+func newClient(cfg *Config, trust *HostKeys, depth int) (*Client, error) {
+	if depth > MaxJumps {
+		return nil, fmt.Errorf("SSH 跳板存在循环或超过 %d 跳", MaxJumps)
+	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 30 * time.Second
 	}
 
-	address := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	address := net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port))
+	var jump *Client
+	if cfg.Jump != nil {
+		var err error
+		jump, err = newClient(cfg.Jump, trust, depth+1)
+		if err != nil {
+			return nil, fmt.Errorf("跳板机认证配置错误: %w", err)
+		}
+	}
 
+	route := []string{strings.ToLower(address)}
+	identity := ""
+	var verified string
+	if jump != nil {
+		route = append(append([]string(nil), jump.route...), route...)
+		identity = jump.identity
+	}
 	// Build auth methods
 	var authMethods []cryptossh.AuthMethod
 
@@ -70,21 +123,56 @@ func NewClient(cfg *Config) (*Client, error) {
 		return nil, fmt.Errorf("no authentication method provided (need password or key path)")
 	}
 
+	c := &Client{address: address, jump: jump, route: route}
 	config := &cryptossh.ClientConfig{
-		User:            cfg.User,
-		Auth:            authMethods,
-		HostKeyCallback: cryptossh.InsecureIgnoreHostKey(), // TODO: Implement proper host key verification
-		Timeout:         cfg.Timeout,
+		User: cfg.User,
+		Auth: authMethods,
+		HostKeyCallback: func(_ string, _ net.Addr, key cryptossh.PublicKey) error {
+			if verified != "" {
+				if cryptossh.FingerprintSHA256(key) != verified {
+					return ErrHostKey
+				}
+				return nil
+			}
+			if err := trust.Verify(route, key); err != nil {
+				return err
+			}
+			verified = cryptossh.FingerprintSHA256(key)
+			if jump != nil {
+				identity = jump.identity
+			}
+			c.identity = fmt.Sprintf("%s%q@%q:%s;", identity, cfg.User, route[len(route)-1], cryptossh.FingerprintSHA256(key))
+			return nil
+		},
+		Timeout: cfg.Timeout,
 	}
 
-	return &Client{
-		config:  config,
-		address: address,
-	}, nil
+	c.config = config
+	return c, nil
 }
 
 // Connect establishes SSH connection
 func (c *Client) Connect() error {
+	if c.jump != nil {
+		if err := c.jump.Connect(); err != nil {
+			return fmt.Errorf("连接跳板机失败: %w", err)
+		}
+		// SSH 转发的 net.Conn 不支持 deadline，超时直接关闭本次专用的跳板连接。
+		timer := time.AfterFunc(c.config.Timeout, func() { c.jump.Close() })
+		conn, err := c.jump.Dial("tcp", c.address)
+		if err == nil {
+			c.client, err = handshake(conn, c.address, c.config)
+		}
+		if !timer.Stop() {
+			c.Close()
+			return errors.New("通过跳板机连接目标超时")
+		}
+		if err != nil {
+			c.Close()
+			return fmt.Errorf("通过跳板机连接目标失败: %w", err)
+		}
+		return nil
+	}
 	client, err := sshDial("tcp", c.address, c.config)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
@@ -95,6 +183,9 @@ func (c *Client) Connect() error {
 
 // Close closes the SSH connection
 func (c *Client) Close() error {
+	if c.jump != nil {
+		_ = c.jump.Close()
+	}
 	if c.client != nil {
 		return c.client.Close()
 	}
@@ -200,8 +291,8 @@ func getKeyAuth(keyPath, passphrase string) (cryptossh.AuthMethod, error) {
 		signer, err = cryptossh.ParsePrivateKey(keyBytes)
 		if err != nil {
 			// If it fails, it might be an encrypted key without passphrase provided
-			if err.Error() == "ssh: cannot decode encrypted private keys" ||
-				err.Error() == "ssh: this private key is passphrase protected" {
+			var missing *cryptossh.PassphraseMissingError
+			if errors.As(err, &missing) {
 				return nil, fmt.Errorf("private key is encrypted, please provide passphrase")
 			}
 			return nil, fmt.Errorf("failed to parse key: %w", err)

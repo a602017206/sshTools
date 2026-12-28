@@ -103,6 +103,18 @@ class MetadataServiceImplTest {
                 .build(), tablesObserver);
         assertTrue(tablesObserver.value.getTablesList().contains("USERS"));
 
+        for (String sql : List.of("create schema QA_A", "create schema QAXA",
+                "create table QA_A.expected(id int)", "create table QAXA.unrelated(id int)")) {
+            RecordingObserver<QueryResult> setup = new RecordingObserver<>();
+            service.executeQuery(ExecuteQueryRequest.newBuilder()
+                    .setToken("secret").setSessionId("h2-meta").setSql(sql).build(), setup);
+            assertNotNull(setup.value);
+        }
+        RecordingObserver<ListTablesResponse> scoped = new RecordingObserver<>();
+        service.listTables(ListTablesRequest.newBuilder()
+                .setToken("secret").setSessionId("h2-meta").setSchema("QA_A").build(), scoped);
+        assertEquals(List.of("EXPECTED"), scoped.value.getTablesList());
+
         RecordingObserver<QueryResult> viewObserver = new RecordingObserver<>();
         service.executeQuery(ExecuteQueryRequest.newBuilder()
                 .setToken("secret")

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type MemcachedNativeClient interface {
@@ -93,9 +94,17 @@ func (memcachedTCPClientFactory) New(ctx context.Context, cfg NativeDatabaseConf
 	return &memcachedTCPClient{connection: connection}, nil
 }
 
-type memcachedTCPClient struct{ connection net.Conn }
+type memcachedTCPClient struct {
+	connection net.Conn
+	statsMu    sync.Mutex
+}
 
 func (c *memcachedTCPClient) Stats(ctx context.Context) (map[string]string, error) {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = c.connection.SetDeadline(deadline)
 	}

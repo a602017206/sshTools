@@ -1,23 +1,26 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import PanelDivider from './components/ui/PanelDivider.svelte';
   import AssetList from './components/AssetList.svelte';
   import TerminalPanel from './components/TerminalPanel.svelte';
   import OpsDashboard from './components/OpsDashboard.svelte';
   import DevToolsPanel from './components/DevToolsPanel.svelte';
+  import SSHHostTrust from './components/SSHHostTrust.svelte';
   import UploadTaskDialog from './components/UploadTaskDialog.svelte';
   import SQLFileProgressDialog from './components/SQLFileProgressDialog.svelte';
   import AddAssetDialog from './components/AddAssetDialog.svelte';
   import AboutDialog from './components/AboutDialog.svelte';
+  import WorkspaceScene from './components/WorkspaceScene.svelte';
   import GlobalSettingsDialog from './components/GlobalSettingsDialog.svelte';
   import InputDialog from './components/ui/InputDialog.svelte';
   import ConfirmDialog from './components/ui/ConfirmDialog.svelte';
-  import { assetsStore, connectionsStore, activeSessionIdStore, themeStore, uiStore, setSidebarWidth, setRightPanelWidth, setFileManagerHeight, setTheme, setActiveDomain } from './stores.js';
+  import { assetsStore, connectionsStore, activeSessionIdStore, themeStore, uiStore, paneSize, restoreSidebarWidth, setSidebarWidth, setRightPanelWidth, setTheme, setActiveDomain } from './stores.js';
   import DomainRail from './components/DomainRail.svelte';
   import { uploadStore, activeTransfers, completedTransfers } from './stores/uploadStore.js';
   import { formatFileSize, formatSpeed, getTransferPercentage } from './stores/uploadStore.js';
   import { CancelTransfer } from '../wailsjs/go/main/App.js';
   import { WindowToggleMaximise } from '../wailsjs/runtime/runtime.js';
-  import { applyAppearanceSettings, getDefaultAppSettings, resolveTheme } from './settings/appearance.js';
+  import { applyAppearanceSettings, getDefaultAppSettings, resolveWorkspaceStyle, workspaceGlassSettings, resolveTheme } from './settings/appearance.js';
   import { isFileDatabase } from './lib/jdbcProducts.js';
   import { connectionAllowsEmptyPassword, isNativeDatabaseType } from './lib/nativeDatabaseTypes.js';
   import { domainLabel, resolveAssetDomain } from './lib/assetDomain.js';
@@ -70,6 +73,7 @@
   let dbErrorTitle = '数据库连接失败';
   let dbErrorMessage = '';
   let appSettings = getDefaultAppSettings();
+  let workspaceStyle = appSettings.workspace_style;
   let settingsDraftSnapshot = null;
   let sqlFileProgress = null;
 
@@ -77,16 +81,20 @@
   $: sshSessions = connectionsArray.filter((session) => sessionMatchesMode(session, 'ssh'));
   $: databaseSessions = connectionsArray.filter((session) => session?.type === 'database');
   $: hasDatabaseSession = databaseSessions.length > 0;
+  $: tunnelAssets = $assetsStore.filter(asset => asset.type === 'tunnel');
   $: connectedSshSessions = sshSessions.filter((session) => session?.connected);
   $: hasActiveServerSession = connectedSshSessions.length > 0;
+  $: reconnectingSession = sshSessions.find(session => session.sessionId === $activeSessionIdStore && session.retryStatus);
   $: boundSshSession =
+    reconnectingSession ||
     connectedSshSessions.find((session) => session.sessionId === $activeSessionIdStore) ||
     connectedSshSessions[connectedSshSessions.length - 1] ||
     null;
   $: boundSessionName = boundSshSession?.connection?.name || boundSshSession?.tabName || '';
   $: showSessionDock = activeMode === 'ssh';
   $: isCopilotOpen = $copilotStore.open;
-  $: copilotWidth = $copilotStore.width;
+  const copilotSize = paneSize('copilot', 360, 280, 520);
+  $: copilotWidth = $copilotSize;
   $: copilotSession = connectionsArray.find((session) => {
     if (!session || session.sessionId !== $activeSessionIdStore) return false;
     return sessionMatchesMode(session, activeMode);
@@ -97,21 +105,25 @@
   $: isDarkTheme = $themeStore === 'dark';
   $: themeToggleTitle = isDarkTheme ? '切换到亮色模式' : '切换到暗色模式';
 
-  $: if (!hasActiveServerSession && activeMode === 'ssh') {
+  $: if (!hasActiveServerSession && !reconnectingSession && activeMode === 'ssh') {
     isRightPanelCollapsed = true;
   }
 
-  // 从 store 获取面板尺寸
-  $: sidebarWidth = $uiStore.sidebarWidth;
-  $: rightPanelWidth = $uiStore.rightPanelWidth;
-  $: fileManagerHeight = $uiStore.fileManagerHeight;
-  $: activeDomain = $uiStore.activeDomain || 'all';
+  // 新打开的工具在窄窗口也应可见。各栏仍保持用户设置的宽度。
+  function revealPane(node, open) {
+    async function update(visible) {
+      if (!visible) return;
+      await tick();
+      if (node.isConnected) node.scrollIntoView({block:'nearest',inline:'nearest'});
+    }
+    update(open);
+    return {update};
+  }
 
-  // Resize state
-  let isResizingSidebar = false;
-  let isResizingRightPanel = false;
-  let isResizingFileManager = false;
-  let isResizingCopilot = false;
+  // 从 store 获取面板尺寸
+  $: sidebarWidth = Math.max(200, Math.min(420, $uiStore.sidebarWidth || 260));
+  $: rightPanelWidth = Math.max(300, Math.min(600, $uiStore.rightPanelWidth || 320));
+  $: activeDomain = $uiStore.activeDomain || 'all';
 
   function applyAndSyncSettings(nextSettings) {
     const resolvedTheme = resolveTheme(nextSettings.theme_mode, nextSettings.theme);
@@ -122,6 +134,7 @@
       theme: resolvedTheme,
       use_system_theme: nextSettings.theme_mode === 'system'
     };
+    workspaceStyle = resolveWorkspaceStyle(appSettings.workspace_style).id;
     applyAppearanceSettings(appSettings);
   }
 
@@ -137,6 +150,9 @@
       font_family: settings.font_family,
       font_size: settings.font_size,
       accent_color: settings.accent_color,
+      workspace_style: resolveWorkspaceStyle(settings.workspace_style).id,
+      ambient_effects: settings.ambient_effects === true,
+      ...workspaceGlassSettings(settings),
       terminal_theme: settings.terminal_theme || 'dark',
       terminal_font_family: settings.terminal_font_family,
       terminal_font_size: settings.terminal_font_size,
@@ -155,6 +171,7 @@
       session_log_enabled: settings.session_log_enabled !== false,
       session_log_retention_days: Number(settings.session_log_retention_days) || 30,
       session_log_redact_enabled: settings.session_log_redact_enabled !== false,
+      hide_ops_commands: settings.hide_ops_commands === true,
       command_suggest_enabled: settings.command_suggest_enabled !== false,
       command_suggest_limit: Number(settings.command_suggest_limit) || 8,
       command_suggest_tab_accept: settings.command_suggest_tab_accept === true,
@@ -199,9 +216,7 @@
         }
       }
       applyAndSyncSettings(merged);
-      if (merged.sidebar_width) {
-        setSidebarWidth(merged.sidebar_width);
-      }
+      restoreSidebarWidth(merged.sidebar_width);
     } catch (error) {
       console.error('Failed to load app settings:', error);
       applyAndSyncSettings({ ...getDefaultAppSettings(), theme_mode: 'system' });
@@ -281,6 +296,7 @@
     };
     const resolvedTheme = resolveTheme(preview.theme_mode, preview.theme);
     setTheme(resolvedTheme);
+    workspaceStyle = resolveWorkspaceStyle(preview.workspace_style).id;
     applyAppearanceSettings({
       ...preview,
       theme: resolvedTheme,
@@ -314,8 +330,22 @@
     }
   }
 
+  function selectDomain(domain) {
+    if (domain === 'tunnel') selectMode('tunnel');
+    else setActiveDomain(domain);
+  }
+
   function selectMode(mode) {
     activeMode = resolveMode(mode);
+    if (activeMode === 'tunnel') {
+      setActiveDomain('tunnel');
+      isSidebarCollapsed = false;
+      if (tunnelAssets.length === 1 && !connectionsArray.some(session => session.type === 'tunnel')) {
+        handleConnect(tunnelAssets[0]);
+      }
+    } else if (activeDomain === 'tunnel') {
+      setActiveDomain('all');
+    }
     if (activeMode === 'database' || activeMode === 'docker' || activeMode === 'tunnel') {
       isRightPanelCollapsed = true;
       return;
@@ -362,111 +392,18 @@
     isRightPanelCollapsed = !isRightPanelCollapsed;
   }
 
-  // Sidebar resize handlers
-  function startSidebarResize(e) {
-    e.preventDefault();
-    if (isSidebarCollapsed || isAddDialogOpen) return;
-    isResizingSidebar = true;
-    document.addEventListener('mousemove', handleSidebarResize);
-    document.addEventListener('mouseup', stopSidebarResize);
-  }
-
-  function handleSidebarResize(e) {
-    if (!isResizingSidebar) return;
-    const newWidth = Math.max(200, Math.min(420, e.clientX));
-    setSidebarWidth(newWidth);
-  }
-
-  function resetSidebarWidth() {
-    if (isAddDialogOpen) return;
-    setSidebarWidth(260);
-  }
-
-  function stopSidebarResize() {
-    isResizingSidebar = false;
-    document.removeEventListener('mousemove', handleSidebarResize);
-    document.removeEventListener('mouseup', stopSidebarResize);
-  }
-
-  // Right panel resize handlers
-  function startRightPanelResize(e) {
-    e.preventDefault();
-    if (isAddDialogOpen) return;
-    isResizingRightPanel = true;
-    document.addEventListener('mousemove', handleRightPanelResize);
-    document.addEventListener('mouseup', stopRightPanelResize);
-  }
-
-  function handleRightPanelResize(e) {
-    if (!isResizingRightPanel) return;
-    const containerWidth = window.innerWidth;
-    const newWidth = Math.max(300, Math.min(600, containerWidth - e.clientX));
-    setRightPanelWidth(newWidth);
-  }
-
-  function stopRightPanelResize() {
-    isResizingRightPanel = false;
-    document.removeEventListener('mousemove', handleRightPanelResize);
-    document.removeEventListener('mouseup', stopRightPanelResize);
-  }
-
-  function startCopilotResize(e) {
-    e.preventDefault();
-    if (isAddDialogOpen || !isCopilotOpen) return;
-    isResizingCopilot = true;
-    document.addEventListener('mousemove', handleCopilotResize);
-    document.addEventListener('mouseup', stopCopilotResize);
-  }
-
-  function handleCopilotResize(e) {
-    if (!isResizingCopilot) return;
-    const dockWidth = showSessionDock && !isRightPanelCollapsed ? rightPanelWidth : 0;
-    const railWidth = showSessionDock && isRightPanelCollapsed ? 40 : 0;
-    const newWidth = Math.max(280, Math.min(520, window.innerWidth - e.clientX - dockWidth - railWidth - 24));
-    copilotStore.setWidth(newWidth);
-  }
-
-  function stopCopilotResize() {
-    isResizingCopilot = false;
-    document.removeEventListener('mousemove', handleCopilotResize);
-    document.removeEventListener('mouseup', stopCopilotResize);
-  }
-
-  // File manager resize handlers
-  function startFileManagerResize(e) {
-    e.preventDefault();
-    if (isAddDialogOpen) return;
-    isResizingFileManager = true;
-    const rightPanel = document.querySelector('[data-right-panel]');
-    if (rightPanel) {
-      const rect = rightPanel.getBoundingClientRect();
-      fileManagerInitialY = e.clientY;
-      fileManagerInitialHeight = fileManagerHeight;
-      rightPanelHeight = rect.height;
-    }
-    document.addEventListener('mousemove', handleFileManagerResize);
-    document.addEventListener('mouseup', stopFileManagerResize);
-  }
-
-  let fileManagerInitialY = 0;
-  let fileManagerInitialHeight = 50;
-  let rightPanelHeight = 0;
-
-  function handleFileManagerResize(e) {
-    if (!isResizingFileManager) return;
-    const deltaY = e.clientY - fileManagerInitialY;
-    const deltaPercent = (deltaY / rightPanelHeight) * 100;
-    const newHeightPercent = Math.max(20, Math.min(80, fileManagerInitialHeight + deltaPercent));
-    setFileManagerHeight(newHeightPercent);
-  }
-
-  function stopFileManagerResize() {
-    isResizingFileManager = false;
-    document.removeEventListener('mousemove', handleFileManagerResize);
-    document.removeEventListener('mouseup', stopFileManagerResize);
-  }
-
   // 连接处理 - 检查类型并路由到对应面板
+  function handleWallConnect(asset, sessionId) {
+    const session = $connectionsStore.get(sessionId);
+    if (session?.connected && session.connection?.id === asset.id &&
+        sessionMatchesMode(session, 'ssh') && terminalPanelRef) {
+      selectMode('ssh');
+      terminalPanelRef.handleTabChange(sessionId);
+      return;
+    }
+    handleConnect(asset);
+  }
+
   function handleConnect(asset) {
     activeMode = modeForAsset(asset);
 
@@ -617,8 +554,10 @@
 
       const isNativeDatabase = isNativeDatabaseType(dbType);
       if (isNativeDatabase) {
-        await TestNativeDatabaseConnection(host, port, user, password, dbType, database);
-        await ConnectNativeDatabase(sessionId, host, port, user, password, dbType, database);
+        const nativeDatabase = dbType === 'mongodb' ? asset.metadata?.mongo_auth_source || 'admin' : database;
+        const nativeUser = asset.auth_type === 'none' ? '' : user;
+        await TestNativeDatabaseConnection(host, port, nativeUser, password, dbType, nativeDatabase);
+        await ConnectNativeDatabase(sessionId, host, port, nativeUser, password, dbType, nativeDatabase);
       } else {
         if (typeof TestDatabaseConnectionWithOptions === 'function') {
           await TestDatabaseConnectionWithOptions(host, port, user, password, dbType, jdbcOptions.database, { ...jdbcOptions.properties, driverProfileID });
@@ -761,6 +700,7 @@
       };
 
       assetsStore.update(assets => [...assets, asset]);
+      if (asset.type === 'tunnel') handleConnect(asset);
     } catch (error) {
       console.error('Failed to add asset:', error);
       throw error;
@@ -825,7 +765,18 @@
           return asset;
         });
       });
-      applyLiveSessionCharset(connectionData.id, connectionData.metadata?.encoding);
+      if (connectionData.type === 'tunnel') {
+        const asset = $assetsStore.find(item => item.id === connectionData.id);
+        const sessionId = `tunnel-${connectionData.id}`;
+        const session = $connectionsStore.get(sessionId);
+        if (asset && session) {
+          connectionsStore.update(sessions => sessions.set(sessionId, {
+            ...session, connection: asset, tunnelRevision: (session.tunnelRevision || 0) + 1
+          }));
+        }
+      } else {
+        applyLiveSessionCharset(connectionData.id, connectionData.metadata?.encoding);
+      }
     } catch (error) {
       console.error('Failed to update asset:', error);
       throw error;
@@ -976,6 +927,7 @@
 </script>
 
 <div class="h-screen w-full flex flex-col {themeClass} ops-shell">
+  <WorkspaceScene scene={workspaceStyle} live />
   <!-- 顶部标题栏 -->
   <header class="h-12 flex-shrink-0 ops-topbar border-b flex items-center px-4" style="pointer-events: {isAddDialogOpen ? 'none' : 'auto'};">
     <div class="flex items-center gap-3">
@@ -997,7 +949,7 @@
         <button
           on:click={() => uploadStore.togglePanel()}
           class="ops-icon-button flex items-center justify-center w-8 h-8 rounded-md transition-all"
-          title="上传任务"
+          title="传输任务"
         >
           <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
@@ -1072,7 +1024,7 @@
   </header>
 
   <!-- 主内容：SSH / 数据库共用壳，TerminalPanel 常驻 -->
-  <div class="flex-1 flex overflow-hidden min-h-0 relative">
+  <div class="workspace-panes flex-1 flex min-h-0 relative">
     {#if isSidebarCollapsed}
     <button
       on:click={toggleSidebar}
@@ -1088,15 +1040,15 @@
     {/if}
 
     <div
-      class="flex-shrink-0 transition-all duration-200 ops-float-panel overflow-hidden"
-      class:collapsed={isSidebarCollapsed}
+      class="flex-shrink-0 ops-float-panel overflow-hidden"
+      class:collapsed={isSidebarCollapsed} use:revealPane={!isSidebarCollapsed}
       style="width: {isSidebarCollapsed ? '0' : sidebarWidth + DOMAIN_RAIL_WIDTH}px; min-width: {isSidebarCollapsed ? '0' : sidebarWidth + DOMAIN_RAIL_WIDTH}px; margin: {isSidebarCollapsed ? '0' : '10px 0 10px 10px'};"
     >
       <div class="h-full flex min-w-0">
         <DomainRail
           {activeDomain}
           disabled={isAddDialogOpen}
-          onSelect={setActiveDomain}
+          onSelect={selectDomain}
         />
         <div class="flex-1 min-w-0 h-full overflow-hidden">
           <AssetList
@@ -1111,33 +1063,17 @@
     </div>
 
     {#if !isSidebarCollapsed}
-    <div
-      class="resize-handle-horizontal ops-split-handle ops-split-handle-col flex-shrink-0 relative group"
-      role="separator"
-      aria-hidden="true"
-      style="cursor: {isAddDialogOpen ? 'default' : 'col-resize'}; height: 100%; pointer-events: {isAddDialogOpen ? 'none' : 'auto'};"
-      on:mousedown={startSidebarResize}
-      on:dblclick={resetSidebarWidth}
-      title="拖拽调整宽度，双击复位 260px"
-    >
-      <button
-        on:click={toggleSidebar}
-        disabled={isAddDialogOpen}
-        class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ops-icon-button flex items-center justify-center w-7 h-7 rounded-md transition-all shadow-md disabled:opacity-50 disabled:cursor-not-allowed opacity-0 group-hover:opacity-100"
-        title="折叠资产列表"
-      >
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path>
-        </svg>
-      </button>
-    </div>
+      <PanelDivider label="资产列表" value={sidebarWidth} min={200} max={420} reset={260}
+        set={setSidebarWidth} collapse={toggleSidebar} disabled={isAddDialogOpen} />
     {/if}
 
-    <div class="flex-1 min-w-0 min-h-0 flex flex-col ops-main-stage relative" style="padding: 10px 8px;">
-      <TerminalPanel bind:this={terminalPanelRef} activeMode={['database', 'docker', 'tunnel'].includes(activeMode) ? activeMode : 'ssh'} />
+    <div class="flex-1 min-h-0 flex flex-col ops-main-stage relative"
+      class:left-gap={isSidebarCollapsed} class:right-gap={!isCopilotOpen && (!showSessionDock || isRightPanelCollapsed)}>
+      <TerminalPanel bind:this={terminalPanelRef} onEditTunnel={handleEditAsset}
+        onCreateTunnel={() => openAddConnection({ assetType: 'tunnel' })} activeMode={['database', 'docker', 'tunnel'].includes(activeMode) ? activeMode : 'ssh'} />
       {#if activeMode === 'overview'}
         <div class="absolute inset-0 z-20 ops-wall-overlay">
-          <OpsDashboard onConnect={handleConnect} onCreateConnection={openAddConnection} />
+          <OpsDashboard onConnect={handleWallConnect} onCreateConnection={openAddConnection} />
         </div>
       {/if}
       {#if activeMode === 'database' && !hasDatabaseSession}
@@ -1151,21 +1087,14 @@
     </div>
 
     {#if isCopilotOpen}
-      <div
-        class="resize-handle-horizontal flex-shrink-0 relative group"
-        role="separator"
-        aria-hidden="true"
-        style="cursor: {isAddDialogOpen ? 'default' : 'col-resize'}; height: 100%; padding: 0 2px; pointer-events: {isAddDialogOpen ? 'none' : 'auto'};"
-        on:mousedown={startCopilotResize}
-      >
-        <div class="h-full w-full rounded"></div>
-      </div>
+      <PanelDivider label="AI 助手" value={copilotWidth} min={280} max={520} reset={360}
+        reverse set={copilotSize.set} disabled={isAddDialogOpen} />
     {/if}
 
     <div
       class="flex-shrink-0 flex flex-col overflow-hidden ops-float-panel"
-      class:collapsed={!isCopilotOpen}
-      style="width: {isCopilotOpen ? copilotWidth : 0}px; min-width: {isCopilotOpen ? '280px' : '0'}; max-width: 520px; margin: {isCopilotOpen ? '10px 8px 10px 0' : '0'};"
+      class:collapsed={!isCopilotOpen} use:revealPane={isCopilotOpen}
+      style="width: {isCopilotOpen ? copilotWidth : 0}px; min-width: {isCopilotOpen ? '280px' : '0'}; max-width: 520px; margin: {isCopilotOpen ? (showSessionDock && !isRightPanelCollapsed ? '10px 0' : '10px 8px 10px 0') : '0'};"
     >
       {#if isCopilotOpen}
         <AIPanel
@@ -1184,31 +1113,14 @@
 
     {#if showSessionDock}
       {#if !isRightPanelCollapsed}
-      <div
-        class="resize-handle-horizontal flex-shrink-0 relative group"
-        role="separator"
-        aria-hidden="true"
-        style="cursor: {isAddDialogOpen ? 'default' : 'col-resize'}; height: 100%; padding: 0 2px; pointer-events: {isAddDialogOpen ? 'none' : 'auto'};"
-        on:mousedown={startRightPanelResize}
-      >
-        <div class="h-full w-full rounded"></div>
-        <button
-          on:click={toggleRightPanel}
-          disabled={isAddDialogOpen}
-          class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ops-icon-button flex items-center justify-center w-7 h-7 rounded-md transition-all shadow-md disabled:opacity-50 disabled:cursor-not-allowed opacity-0 group-hover:opacity-100"
-          title="折叠会话工具"
-        >
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
-          </svg>
-        </button>
-      </div>
+        <PanelDivider label="会话工具" value={rightPanelWidth} min={300} max={600} reset={320}
+          reverse set={setRightPanelWidth} collapse={toggleRightPanel} disabled={isAddDialogOpen} />
       {/if}
 
       <div
         data-right-panel="true"
         class="flex-shrink-0 flex flex-col overflow-hidden ops-float-panel"
-        class:collapsed={isRightPanelCollapsed}
+        class:collapsed={isRightPanelCollapsed} use:revealPane={!isRightPanelCollapsed}
         style="width: {isRightPanelCollapsed ? '0' : rightPanelWidth}px; min-width: {isRightPanelCollapsed ? '0' : '300px'}; max-width: 600px; margin: {isRightPanelCollapsed ? '0' : '10px 10px 10px 0'};"
       >
         {#if !isRightPanelCollapsed}
@@ -1332,6 +1244,7 @@
     onCancel={dismissDatabaseError}
   />
 
+  <SSHHostTrust />
   <UploadTaskDialog />
   <SQLFileProgressDialog
     progress={sqlFileProgress}
@@ -1517,53 +1430,10 @@
     overflow: hidden;
   }
 
-  .resize-handle-horizontal {
-    width: auto;
-    height: 100%;
-    transition: background-color 0.2s ease;
-    z-index: 100;
-    background-color: transparent;
-    position: relative;
-  }
-
-  .resize-handle-horizontal > div {
-    width: 1px;
-    height: 100%;
-    background-color: transparent;
-    border-radius: 0;
-    transition: background-color 0.2s ease, width 0.2s ease;
-    opacity: 0;
-  }
-
-  .resize-handle-horizontal:hover > div {
-    background-color: var(--border-primary);
-    width: 2px;
-    opacity: 1;
-  }
-
-  .resize-handle-vertical {
-    height: auto;
-    width: 100%;
-    transition: background-color 0.2s ease;
-    z-index: 100;
-    background-color: transparent;
-    position: relative;
-  }
-
-  .resize-handle-vertical > div {
-    height: 1px;
-    width: 100%;
-    background-color: transparent;
-    border-radius: 0;
-    transition: background-color 0.2s ease, height 0.2s ease;
-    opacity: 0;
-  }
-
-  .resize-handle-vertical:hover > div {
-    background-color: var(--border-primary);
-    height: 2px;
-    opacity: 1;
-  }
+  .workspace-panes { overflow-x:auto; overflow-y:hidden; }
+  .workspace-panes .ops-main-stage { min-width:min(300px,100vw); padding-block:10px; }
+  .ops-main-stage.left-gap { padding-left:8px; }
+  .ops-main-stage.right-gap { padding-right:8px; }
 
   @media (max-width: 768px) {
     .header-title {

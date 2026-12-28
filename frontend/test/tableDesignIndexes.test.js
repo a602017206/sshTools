@@ -90,3 +90,15 @@ test('索引按方言限定表、库和标识符，拒绝重复字段及分析�
   assert.equal(indexStatement({ ...mysql, databaseType: 'starrocks' }, draft), '');
   assert.doesNotMatch(indexStatement({ ...local, databaseType: 'duckdb' }, draft), /DESC/);
 });
+
+test('openGauss 分解复合索引不依赖 LATERAL，读取列方向并保留约束保护', () => {
+  const scope = { databaseType: 'opengauss', schemaName: "a'b", tableName: 'orders' };
+  const sql = indexListSQL(scope);
+  assert.doesNotMatch(sql, /LATERAL/i);
+  assert.match(sql, /current_setting\('max_index_keys'\)/);
+  assert.match(sql, /k\.pos <= x\.indnatts/);
+  assert.match(sql, /indoption\[k\.pos - 1\]/);
+  assert.match(sql, /n.nspname='a''b'/);
+  assert.match(sql, /c\.oid IS NOT NULL/);
+  assert.match(indexListSQL({ ...scope, databaseType: 'kingbase' }), /LATERAL/);
+});

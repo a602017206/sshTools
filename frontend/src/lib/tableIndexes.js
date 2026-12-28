@@ -22,16 +22,22 @@ export function indexListSQL({ databaseType, databaseName, schemaName, tableName
         FROM information_schema.statistics
         WHERE TABLE_SCHEMA = ${databaseName ? literal(databaseName) : 'DATABASE()'} AND TABLE_NAME = ${table}
         ORDER BY INDEX_NAME, SEQ_IN_INDEX`;
-    case 'postgresql':
+    case 'postgresql': {
+      // openGauss 6 不支持关联的 LATERAL 函数，按服务端最大键数生成序号。
+      const positions = databaseType === 'opengauss'
+        ? "JOIN generate_series(1, current_setting('max_index_keys')::int) k(pos) ON k.pos <= x.indnatts"
+        : 'CROSS JOIN LATERAL generate_series(1, x.indnatts) k(pos)';
       return `SELECT i.relname, x.indisunique, x.indisprimary, a.amname,
-        pg_get_indexdef(x.indexrelid, k.pos, true), '', c.oid IS NOT NULL, n.nspname
+        pg_get_indexdef(x.indexrelid, k.pos, true),
+        CASE WHEN (x.indoption[k.pos - 1] & 1) = 1 THEN 'D' ELSE 'A' END, c.oid IS NOT NULL, n.nspname
         FROM pg_catalog.pg_index x JOIN pg_class t ON t.oid=x.indrelid
         JOIN pg_namespace n ON n.oid=t.relnamespace JOIN pg_class i ON i.oid=x.indexrelid
         JOIN pg_am a ON a.oid=i.relam
         LEFT JOIN pg_constraint c ON c.conindid=x.indexrelid AND c.conrelid=t.oid
-        CROSS JOIN LATERAL generate_series(1, x.indnatts) k(pos)
+        ${positions}
         WHERE t.relname=${table} AND n.nspname=${schemaName ? literal(schemaName) : 'current_schema()'}
         ORDER BY i.relname,k.pos`;
+    }
     case 'sqlite':
       return `SELECT il.name, il."unique", il.origin='pk', 'BTREE', COALESCE(ix.name,'(表达式)'),
         CASE ix."desc" WHEN 1 THEN 'D' ELSE 'A' END, il.origin!='c'

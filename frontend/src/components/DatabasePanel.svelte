@@ -1,5 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
+  import { paneSize } from '../stores.js';
+  import { resizePane } from '../lib/paneResize.js';
   import { buildQualifiedTableName, buildTableBrowseSQL } from '../lib/tableQueryBuilder.js';
   import { formatConnectionError } from '../lib/formatConnectionError.js';
   import { CONNECTION_LOST_MESSAGE } from '../lib/databaseConnectionError.js';
@@ -19,9 +21,10 @@
   let resourcePath = '';
   let queryHistory = [];
   let dbTypeLabel = '';
-  let editorRatio = 0.58;
-  let isResizingSplit = false;
-  let splitShell;
+  const editorPercentSize = paneSize('databaseEditorPercent', 58, 30, 75);
+  $: editorRatio = $editorPercentSize / 100;
+  let splitHeight = 0;
+  $: pixelsPerUnit = Math.max(1, splitHeight - 8) / 100;
 
   const historyLimit = 50;
 
@@ -350,26 +353,8 @@
     return { kind: 'value', text: String(cell) };
   }
 
-  function startSplitResize(event) {
-    event.preventDefault();
-    isResizingSplit = true;
-    const onMove = (moveEvent) => {
-      if (!isResizingSplit || !splitShell) return;
-      const rect = splitShell.getBoundingClientRect();
-      const next = (moveEvent.clientY - rect.top) / rect.height;
-      editorRatio = Math.max(0.3, Math.min(0.75, next));
-    };
-    const onUp = () => {
-      isResizingSplit = false;
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  }
-
-  function resetSplitRatio() {
-    editorRatio = 0.58;
+  function editorPercent(handle) {
+    return handle.previousElementSibling.getBoundingClientRect().height / pixelsPerUnit;
   }
 </script>
 
@@ -435,7 +420,7 @@
       {/if}
     </div>
 
-    <div class="db-split" bind:this={splitShell}>
+    <div class="db-split" bind:clientHeight={splitHeight}>
       <div class="sql-editor-shell db-editor" style={`flex: ${editorRatio} 1 0;`}>
         <textarea
           class="query-textarea"
@@ -455,8 +440,9 @@
         role="separator"
         aria-orientation="horizontal"
         title="拖拽调整比例，双击复位 58/42"
-        on:mousedown={startSplitResize}
-        on:dblclick={resetSplitRatio}
+        tabindex="0" aria-label="调整编辑器高度" aria-valuenow={Math.round(editorRatio*100)} aria-valuemin="30" aria-valuemax="75"
+        use:resizePane={{axis:'y',value:editorRatio*100,measure:editorPercent,pixelsPerUnit,min:30,max:75,
+          step:5,reset:58,set:editorPercentSize.set}}
       ></div>
 
       <div class="results-wrapper" style={`flex: ${1 - editorRatio} 1 0;`}>

@@ -105,3 +105,26 @@ test('Oracle 未选 Schema 时不自动全库扫列', async () => {
   await complete('SELECT apps.|');
   assert.equal(requests.length, 0);
 });
+
+test('长脚本首屏之外的当前语句也能解析别名，不从注释中补全', async () => {
+  const { complete } = fixture();
+  const prefix = 'select 1;\n'.repeat(380);
+  const result = await complete(prefix + 'select a.ap| from apps a');
+  assert.deepEqual(result.map(item => item.label), ['id', 'app_state']);
+  assert.deepEqual(await complete(prefix + 'select 1 -- apps.|', true), []);
+});
+
+test('大文档尾部在分段解析后仍可补全，已取消的请求不加载元数据', async () => {
+  const { source, complete, requests } = fixture();
+  const prefix = 'select 1;\n'.repeat(1800);
+  const state = EditorState.create({
+    doc: prefix + 'select a.ap from apps a',
+    extensions: [queryDialect('postgresql').extension]
+  });
+  const context = new CompletionContext(state, prefix.length + 11, true);
+  Object.defineProperty(context, 'aborted', { value: true });
+  assert.equal(await source.complete(context), null);
+  assert.equal(requests.length, 0);
+  const items = await complete(prefix + 'select a.ap| from apps a');
+  assert.deepEqual(items.map(item => item.label), ['id', 'app_state']);
+});
